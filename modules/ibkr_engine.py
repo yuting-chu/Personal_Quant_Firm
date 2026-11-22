@@ -204,6 +204,13 @@ class IBKREngine:
             c = Forex(sym_clean)
             self.ib.qualifyContracts(c)
             return c
+        elif sec_type == "BOND":
+            if symbol.startswith("IBCID") or len(sym_clean) == 9:
+                c = Contract(secType="BOND", exchange="SMART", currency="USD")
+                c.cusip = symbol
+            else:
+                c = Contract(secType="BOND", symbol=sym_clean, exchange="SMART", currency="USD")
+            return c
         else:
             # 美股現貨 / ETF (包含 TLT, SPY, QQQ, AAPL 等)
             c = Stock(sym_clean, "SMART", "USD")
