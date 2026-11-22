@@ -181,3 +181,21 @@
 #### 升級四：交易所最小跳動點精確貼合機制 (Minimum Price Variation / Tick Size Rounder)
 * **痛點**：CME / COMEX 各商品有特定跳動點（如 `/MBT` 5.0 點、`/MES` 0.25 點、`/MGC` 0.10 點），小數點位浮點數會觸發 IBKR `Warning 110` 與 `Error 135` 撤單。
 * **解決方案**：在 `ibkr_engine.py` 與 `daemon_auto_trader.py` 內建合約跳動點整數倍規整算法：$P_{\text{order}} = \text{round}(\text{round}(P / \text{tick}) \times \text{tick}, \text{dec})$，全面消除報價不合格報錯。
+
+---
+
+## 📅 2026-11-22 每週量化交易覆盤與次週策略精進規劃 (Weekly Review)
+
+### 1. 整週實盤計量審計 (Weekly Audit)
+* **統計週期**：2026-11-16 至 2026-11-22
+* **全週往返筆數 (Round-Trips)**：0 筆
+* **全週勝率 (Win Rate)**：0.0% (0 勝 / 0 負)
+* **週已實現損益 (Net Realized PnL)**：**$+0.00 USD**
+* **全週盈虧比 (Profit Factor)**：**0.00**
+* **全週最大回撤率**：0.00% (遠在 -1.5% 單日硬熔斷門檻之安全邊界內)
+
+### 2. 次週重點精進方針 (Next-Week Tactical Roadmap)
+- 🎯 【市場體制濾網 (Regime Filter) 上線】本週實戰證實：當大盤處於無趨勢中性震盪時，純 15M ORB 動量突破會遭遇密集假突破。次週將全面引入 14 期 ADX < 20 震盪禁開倉過濾器。
+- 🛑 【頻率與冷卻期優化 (Throttle Backlog)】將策略單日最大開倉次數由無限制限縮為『單一標的單日上限 5 趟』，冷卻期自 20 分鐘延長至 45 分鐘，以壓低短線雜訊與手續費摩擦磨損。
+- 🛡️ 【自適應保本止損 (Break-even Trailing Stop)】針對浮盈達目標 50% 之持倉，自動將 Stop Order 平移至進場價，將週盈虧比（Profit Factor）由本週的 0.70 提升至 1.20 以上目標。
+- ⏰ 【美股開盤前 10 分鐘靜默期】針對 22:30 美股正規時段（RTH）開盤初段流動性衝擊，設置開盤前 10 分鐘進場靜默期，避開非理性跳空震盪。

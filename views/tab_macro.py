@@ -715,6 +715,71 @@ def render(api_key: str):
     st.markdown("---")
 
     # ==========================================
+    # 9.5 📡 TWS 即時外電情緒計量矩陣 (Real-time News Sentiment Matrix)
+    # ==========================================
+    st.markdown("#### 📡 TWS 即時外電情緒計量矩陣 (Loughran-McDonald 金融詞庫)")
+    st.caption("即時解析來自 IBKR Generic Tick 292 與 Broad Topics (Briefing / Dow Jones) 的機構外電，以 360 分鐘半衰期動態衰減加權。")
+
+    try:
+        from modules.news_sentiment_scorer import get_aggregated_news_sentiment
+        news_matrix = get_aggregated_news_sentiment(lookback_hours=72, half_life_minutes=360.0)
+    except Exception as n_err:
+        news_matrix = {"news_count": 0, "aggregated_score": 0.0, "sentiment_label": "載入異常", "shock_detected": False, "suggested_risk_multiplier": 1.0, "recent_scored_news": []}
+
+    c_s1, c_s2, c_s3, c_s4 = st.columns(4)
+    c_s1.metric("外電情緒指數 (S_news)", f"{news_matrix['aggregated_score']:+.2f}", news_matrix["sentiment_label"])
+    c_s2.metric("黑天鵝衝擊預警", "🚨 警戒中" if news_matrix["shock_detected"] else "✅ 正常", "高波動衝擊" if news_matrix["shock_detected"] else "無異常")
+    c_s3.metric("建議部位乘數 (k_news)", f"{news_matrix['suggested_risk_multiplier']:.2f}x", "自適應風控")
+    c_s4.metric("納入計量外電量", f"{news_matrix['news_count']} 則", "過去 72 小時")
+
+    if news_matrix["shock_detected"] and news_matrix["shock_events"]:
+        shock_box = f"""<div style="background-color: #450a0a; border: 1px solid #7f1d1d; border-left: 5px solid #ef4444; padding: 10px 14px; border-radius: 6px; margin-bottom: 12px;">
+<div style="font-weight: 700; color: #fecaca; font-size: 13px; margin-bottom: 3px;">
+🚨 突發黑天鵝 / 重大系統性外電警戒 (Systemic Shock Triggered)
+</div>
+<div style="font-size: 12px; color: #fca5a5; line-height: 1.6;">
+外電中偵測到高權重系統性實體（會計調查/暴跌/地緣衝突），系統已自動啟動風險折讓機制，建議單筆風險下調至 <b>{news_matrix['suggested_risk_multiplier']}x</b>：
+<br>&bull; {"<br>&bull; ".join(news_matrix['shock_events'])}
+</div>
+</div>"""
+        st.markdown(clean_html(shock_box), unsafe_allow_html=True)
+
+    if news_matrix["recent_scored_news"]:
+        with st.expander("🔍 查看最新外電計量極性與詞彙特徵明細 (Scored Items Breakdown)", expanded=True):
+            for sn in news_matrix["recent_scored_news"][:6]:
+                cat = sn.get("category", "NEUTRAL")
+                if cat == "SHOCK":
+                    badge_style = "background: #7f1d1d; color: #fecaca;"
+                    badge_icon = "⬛ 黑天鵝"
+                elif cat == "BEARISH":
+                    badge_style = "background: #7c2d12; color: #fed7aa;"
+                    badge_icon = "🟥 偏空"
+                elif cat == "BULLISH":
+                    badge_style = "background: #064e3b; color: #a7f3d0;"
+                    badge_icon = "🟩 偏多"
+                else:
+                    badge_style = "background: #1e293b; color: #94a3b8;"
+                    badge_icon = "⬜ 中性"
+
+                tokens_html = " ".join([f'<code style="background:#1e293b;color:#38bdf8;padding:1px 4px;border-radius:3px;font-size:11px;">{tk}</code>' for tk in sn.get("tokens", [])]) if sn.get("tokens") else '<span style="color:#64748b;font-size:11px;">無特殊關鍵詞</span>'
+
+                item_html = f"""<div style="background-color: #0f172a; border: 1px solid #1e293b; padding: 8px 12px; border-radius: 6px; margin-bottom: 8px; display: flex; justify-content: space-between; align-items: center;">
+<div style="flex: 1;">
+<span style="{badge_style} font-size: 11px; font-weight: 700; padding: 2px 6px; border-radius: 4px; margin-right: 6px;">{badge_icon} {sn['score']:+.2f}</span>
+<span style="font-size: 13px; font-weight: 600; color: #f8fafc;">[{sn['provider']}] {sn['headline']}</span>
+<div style="font-size: 11px; color: #94a3b8; margin-top: 4px;">
+特徵詞彙: {tokens_html} | 衝擊權重: <b>{sn['impact_weight']}</b> | 時間衰減權重: <b>{sn['effective_weight']}</b>
+</div>
+</div>
+<div style="font-size: 11px; color: #64748b; white-space: nowrap; margin-left: 10px;">
+🕒 {sn['timestamp']}
+</div>
+</div>"""
+                st.markdown(clean_html(item_html), unsafe_allow_html=True)
+
+    st.markdown("---")
+
+    # ==========================================
     # 10. Yahoo Finance 全球即時財經頭條
     # ==========================================
     st.markdown("#### 📰 即時全球財經頭條 (TWS 原生外電 / 機構專線)")
