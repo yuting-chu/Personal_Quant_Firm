@@ -4,6 +4,150 @@
 
 ---
 
+## [1.20.0] - 2026-11-29
+
+### 🛡️ 里程碑：實盤審計重大缺陷修復、成交回報事件綁定、CME 微型外匯期貨遷移與 Bad-Tick 防禦過濾 (Production Audit Remediation & Defense Suite)
+
+#### 核心新增與架構修復 (Added & Fixed)
+- **⚡ IBKR 成交回報（`execDetails` & `commissionReport`）即時回呼與原子性入庫 (`modules/ibkr_engine.py` & `modules/database.py`)**：
+  - 廢除舊版下單即以限價預估成交之缺陷，全面綁定 IBKR 原生 `execDetailsEvent` 與 `commissionReportEvent` 回呼事件。
+  - `trade_logs` 資料庫表擴充結構：新增 `order_id`、`exec_id`、`price`、`quantity`、`commission` 等欄位，確保真實撮合價格、成交時間與佣金成本原子性落盤。
+- **🚨 單日最大虧損（-1.5% NAV）硬熔斷實作校正 (`scripts/daemon_auto_trader.py` & `modules/database.py`)**：
+  - 修復 `get_today_realized_pnl()` 漏計 `action='SELL'` 實現損益之嚴重漏洞。
+  - 實裝保守雙軌比對機制：同時比對 SQLite 本地成交累計損益與 IBKR 帳戶摘要之 `realized_pnl`，強制取兩者較差值（$\min(PnL_{\text{DB}}, PnL_{\text{IB}})$），破標立即凍結所有新開倉與沖銷。
+  - 修復熔斷跨日鎖定旗標，確保每日午夜（00:00 台北時間）自動平滑重置熔斷狀態。
+- **💱 CME 微型外匯期貨全面遷移 (`modules/ibkr_engine.py`, `scripts/daemon_auto_trader.py` & `views/tab_daemon.py`)**：
+  - 全面將歐元與日圓交易標的由 IDEALPRO 現貨實體交割（`CASH`）升級遷移至 CME 微型外匯期貨：微型歐元 `/M6E`（乘數 12,500）與微型日圓 `/M6J` / `MJY`（乘數 1,250,000）。
+  - 徹底杜絕實體現貨外幣負債所衍生之隔夜拆借融資利息（Margin Interest Debt）。
+- **⚖️ 雙向外匯現金餘額自動軋平引擎 (`scripts/rebalance_fx_balances.py` & `modules/ibkr_engine.py`)**：
+  - 實作 `flatten_fx_cash_balances()`，自動辨識各幣別負債（如 -60,000 EUR）與過剩資產（如 +18,949,770 JPY），以標準手數與跳動點透過 IDEALPRO 掛單自動軋平歸零至 USD 本位。
+  - 支援 `--dry-run` 模擬試算與 `--execute` 實盤直送。
+- **🛡️ 防禦性異常報價過濾器 (Bad-Tick Anomaly Filter - `scripts/daemon_auto_trader.py`)**：
+  - 實作 `extract_safe_market_price()`：嚴格校驗買賣盤價差合法性（Bid $\le$ Ask），並引入基準偏離安全閥（美債/外匯最大偏離 3.0%，股票指數 15.0%）。
+  - 阻斷如 TLT 81.4 跌至 40.75 等行情源異常單一 Tick 觸發非理性停損平倉。
+- **📐 期貨合約移動停損單位成本換算修正 (`scripts/daemon_auto_trader.py`)**：
+  - 修正 IBKR API 對於期貨回傳 `pos.avgCost` 包含合約乘數之結構特性，以 `entry_price = pos.avgCost / mult` 換算合約單價，解決因單位錯位導致期貨移動停損無法正常追蹤之嚴重缺陷。
+- **📊 每日/每週投研郵件排程計量動態計算重構 (`scripts/daily_report_dispatcher.py`)**：
+  - 廢棄寫死靜態檔案讀取，改為直接查詢 live SQLite 資料庫動態計算損益。
+  - 完整適配多資產期貨乘數與間接匯率除數定價，自動根據資產類別動態格式化小數位數。
+- **⏸️ 週末全時段休市保護與 Windows 記錄檔安全輪轉 (`scripts/daemon_auto_trader.py`)**：
+  - 新增 `WEEKEND_CLOSED` 交易時段狀態（週六 05:00 ~ 週一 07:00 台北時間），全時段自動抑制掛單與無效重試。
+  - 實裝 `SafeRotatingFileHandler` 具備 Windows 檔案鎖衝突自動降級 copy-truncate 機制，安全切分巨量日誌。
+- **🧪 16 項單元測試套件全數通過 (`tests/test_audit_remediation.py`)**：
+  - 針對壞報價過濾、期貨成本乘數換算、時段判定、熔斷判定等 16 個關鍵邏輯建立自動化測試，100% 綠燈通過。
+
+---
+
+## [1.19.0] - 2026-11-22
+
+### 📰 里程碑：TWS Generic Tick 292 原生新聞流、Loughran-McDonald 財經詞典即時情緒矩陣與美國國債券支援 (TWS Real-time News Stream & Lexicon Sentiment Matrix)
+
+#### 核心新增與架構升級 (Added & Enhanced)
+- **📡 TWS Generic Tick 292 原生新聞串流整合 (`modules/ibkr_engine.py` & `modules/news_fetcher.py`)**：
+  - 透過 IBKR Socket 訂閱 Tick 292 即時新聞串流廣播，毫秒級監聽彭博、道瓊、路透新聞標題與文章 ID。
+  - 實作自動文章內容拉取與 SQLite 原生新聞快取庫（`tws_news_cache`），杜絕依賴外部爬蟲之斷流風險。
+- **📚 Loughran-McDonald 財經專業情感詞典即時評分中樞 (`modules/news_sentiment_scorer.py` & `modules/sentiment_engine.py`)**：
+  - 捨棄通用英文 NLP 詞庫，全面導入華爾街計量專用之 Loughran-McDonald 情感詞典（負面詞、正面詞、不確定性、法律訴訟與情態強弱）。
+  - 實作黑天鵝外生衝擊偵測器（Geopolitical Shock / Liquidity Crisis），即時調節全域風險乘數（`risk_multiplier`）。
+- **📊 雙支柱市場隱含情緒矩陣 (`modules/market_sentiment_matrix.py` & `modules/database.py`)**：
+  - 結合「文本情緒得分（News Text Sentiment）」與「市場隱含情緒（VIX 期限結構、股債比值、美元信用利差）」，輸出動態加權複合情緒指標。
+- **🖥️ 前台原生新聞專題看板與內嵌閱讀器 (`views/tab_macro.py` & `views/tab_daemon.py`)**：
+  - 即時展示 TWS 原生快訊，點擊直接展開新聞全文與計量詞頻分析報告。
+  - 前台計量對沖解讀改採高對比淺色色塊橫條（High-Contrast Light Strips），徹底杜絕深淺模式錯位。
+- **🏛️ 美國政府固定收益公債合約支援 (`modules/ibkr_engine.py`)**：
+  - 在 `make_contract` 中原生擴充支援 `BOND` 證券類型，為宏觀利率與曲線調控提供實盤介面。
+
+---
+
+## [1.18.0] - 2026-11-20
+
+### ⚖️ 里程碑：風險平價波動率頭寸規模、股票組合 Beta 約束與雙模態動量突破 (Risk Parity Sizing & Portfolio Beta Constraints)
+
+#### 核心新增與模型優化 (Added & Enhanced)
+- **📐 風險平價波動率頭寸規模模型 (Risk Parity Volatility Sizing - `scripts/daemon_auto_trader.py`)**：
+  - 以每筆交易錨定固定風險預算 $200 USD（約佔總 NAV 0.02%），根據 14 期 ATR 與各資產保證金乘數動態推導開倉口數：
+    $$Q = \text{clamp}\left(\left\lfloor \frac{\text{Target Risk}}{\text{SL Dist} \times \text{Multiplier}} \right\rfloor, Q_{\min}, Q_{\max}\right)$$
+  - 杜絕齊頭式單一合約下單，實現波動率反比的均勻風險配置。
+- **🛡️ 投組股票指數 Beta 總敞口硬約束 (Portfolio Equity Beta Constraint - `scripts/daemon_auto_trader.py`)**：
+  - 針對 `/MES`, `/MNQ`, `/M2K` 三大股票指數期貨，實施同方向合併總口數上限約束（`MAX_TOTAL_INDEX_CONTRACTS = 4`），嚴防高相關性股票資產疊加導致單邊曝險超標。
+- **🚀 超強單邊雙模態突破機制 (Dual-Mode Momentum Entry - `scripts/daemon_auto_trader.py`)**：
+  - 當 ADX 展現超強動量趨勢（$\text{ADX} \ge 35$）且均線斜率呈陡峭發散時，動態啟動雙模突破掛單，貼近現價抓取強勢趨勢波段。
+- **⏰ 每日投研報告固定於 21:00 台北時間定錨派發 (`scripts/daily_report_dispatcher.py`)**：
+  - 採用牆鐘時間鎖定（Wall-Clock 21:00 TST），並引入日期鎖狀態防重派機制，保證美股開盤前準時送達投研摘要。
+
+---
+
+## [1.17.0] - 2026-11-18
+
+### 🔬 里程碑：微觀結構全面精進——體制遲滯帶、自適應進場緩衝、智能部位沖銷與時段感知風控 (Market Microstructure & Session-Aware Budgeting)
+
+#### 核心新增與演算法精進 (Added & Microstructure)
+- **〰️ 體制切換遲滯帶 (Hysteresis Band $\pm 0.25 \cdot \text{ATR}$ - `scripts/daemon_auto_trader.py`)**：
+  - 在 50 EMA 基準線上外加上下 $\pm 0.25 \cdot \text{ATR}$ 緩衝通道，徹底消除價格在均線微幅震盪時產生的過度頻繁多空翻轉與假突破磨損。
+- **🎯 ADX 動態自適應進場緩衝 ($k_1(\text{ADX})$ - `scripts/daemon_auto_trader.py`)**：
+  - 當 $\text{ADX} \ge 30.0$ 強趨勢時收縮 $k_1$，貼近現價避免踏空；當 $\text{ADX} \le 20.0$ 震盪整理時放大 $k_1$，要求深幅回調提高安全邊際。
+- **🔄 淨部位智能沖銷機制 (Position Netting Engine - `scripts/daemon_auto_trader.py`)**：
+  - 當系統產生反向體制信號時，優先發送市價單平反向庫存，杜絕期貨多空雙向鎖倉與保證金浪費。
+- **🔢 交易所跳動點整數倍規整算法 (Tick Size Rounder - `modules/ibkr_engine.py` & `scripts/daemon_auto_trader.py`)**：
+  - 內建各合約最小跳動點四捨五入算法（如 `/MBT` 5.0、`/MES` 0.25、`/MGC` 0.10、`EURUSD` 0.00005），根除小數點精度違規導致之 `Error 135` 報錯。
+- **🕒 時段感知風險預算與活躍時段過濾器 (Session-Aware Budgeting & Active Hours Filter - `scripts/daemon_auto_trader.py`)**：
+  - 劃分 `ASIA`（亞洲盤）、`LONDON`（倫敦歐洲盤）、`US_RTH`（美股常規盤）、`US_ETH`（美股電子盤）四個獨立時段。
+  - 各商品僅在其高流動性時段開倉（例如歐美外匯與原油僅在倫敦與美盤掛單），各時段配置獨立交易配額，時段交接時自動重置。
+
+---
+
+## [1.16.0] - 2026-11-16
+
+### 🌐 里程碑：9 大全資產覆蓋拓展、14 期 ATR 動態自適應定價中樞與多空雙向狀態機 (Multi-Asset Expansion & Dynamic ATR Engine)
+
+#### 核心新增與模型落地 (Added & Models)
+- **🌍 9 大核心商品跨資產覆蓋拓展 (`scripts/daemon_auto_trader.py` & `modules/ibkr_engine.py`)**：
+  - 覆蓋標的擴充至：`/MES` (微型標普)、`/MNQ` (微型那指)、`USDJPY` (日圓套息)、`/MGC` (微型黃金)、`EURUSD` (歐美外匯)、`/MCL` (微型輕原油)、`TLT` (長天期公債)、`/M2K` (微型羅素2000)、`/MBT` (微型比特幣)。
+  - 涵蓋股票 Beta、科技成長、小盤規模、實質利率、去美元化、能源滯脹、長存續期減震與全球貨幣流動性全光譜。
+- **📏 14 期 Wilder ATR 動態自適應定價中樞 (Priority 1: ATR Dynamic Pricing Engine)**：
+  - 告別固定點數停損停利，全面改採 $k_1 \cdot \text{ATR}$（進場緩衝）、$k_2 \cdot \text{ATR}$（動態停損）與 $k_3 \cdot \text{ATR}$（動態獲利），自適應當前市場波幅擴張與擠壓。
+- **🔁 多空雙向 50 EMA 體制狀態機與對稱保本追蹤止損 (Priority 2: Long/Short Regime Engine)**：
+  - 實現多頭回調做多、空頭反彈做空之對稱交易邏輯；持倉浮盈達 50% TP 目標時，多空雙向自動平移 Stop Order 至開倉保本價。
+- **📈 前台 9 大多元資產體制矩陣看板與 30 日滾動相關性熱圖 (Priority 3: Risk Dashboard & Correlation Heatmap - `views/tab_daemon.py`)**：
+  - 整合 `views/tab_daemon.py`，展示 9 大資產實時 ATR、ADX、體制狀態與動態掛單參數；Plotly 動態繪製跨資產滾動協方差與相關性矩陣。
+
+---
+
+## [1.15.0] - 2026-11-15
+
+### 📬 里程碑：自動化每日/每週投研郵件派發系統、ADX 體制濾網與黃金外匯擴展 (Automated Dispatcher & ADX Regime Filtering)
+
+#### 核心新增與優化 (Added & Enhanced)
+- **📧 自動化每日/每週交易報告郵件派發系統 (`scripts/daily_report_dispatcher.py`)**：
+  - 整合 Gmail SMTP SSL/TLS 安全加密通訊，定時自動向投資人與投委會派發當日交易日誌、損益歸因、持倉結構與宏觀洞見。
+  - 支援週日派發每週覆盤總結報告，並自動根據當前星期進行週報/日報智慧路由。
+- **🛡️ 15M ADX 趨勢體制過濾器 (`scripts/daemon_auto_trader.py`)**：
+  - 當 14 期 $\text{ADX} < 20$ 時判定為中性窄幅震盪，強制壓制動量突破開倉，有效杜絕假突破洗盤磨損。
+- **🔒 自適應保本追蹤止損機制 (Adaptive Break-even Trailing Stop)**：
+  - 監控進行中部位，浮盈達 50% 時自動將 IBKR 止損單修訂至開倉成本價，全面鎖定無風險交易。
+- **🔇 美股正規開盤前 10 分鐘噪聲靜默期**:
+  - 22:30 ~ 22:40 台北時間實施下單靜默，規避現貨開盤瞬間的非理性跳空震盪與極端滑點。
+- **🥇 多元資產擴展至黃金與歐美外匯 (`/MGC`, `EURUSD`)**：
+  - 正式將 COMEX 微型黃金期貨與 IDEALPRO 5 位小數外匯接入背景自動交易守護進程。
+
+---
+
+## [1.14.0] - 2026-11-13
+
+### 🛡️ 里程碑：守護進程穩定性大幅強化、TWS 斷線自癒循環與逾時掛單動態刷新 (Resilient Reconnect & Stale Order Management)
+
+#### 核心新增與修復 (Added & Fixed)
+- **🔌 TWS 斷線自癒機制 (Resilient Auto-Reconnect Loop - `scripts/daemon_auto_trader.py`)**：
+  - 針對 IB Gateway / TWS 深夜每日伺服器例行維護斷線，實作智慧重連退避循環（30 秒間隔輪詢），通訊恢復後無縫接軌繼續交易，杜絕進程崩潰退出。
+- **🔁 Client ID 衝突自動輪詢重試 (Error 326 Collision Retry - `modules/ibkr_engine.py`)**：
+  - 當遇到本地多進程搶佔同一 Client ID 時，自動在候選 ID 池中逐一嘗試，達成毫秒級平滑連線。
+- **⏱️ 20 分鐘逾時單動態撤單刷新 (Stale Order Dynamic Refresh with Spatial Drift)**：
+  - 偵測掛單超過 20 分鐘且市場現價偏離超過閾值之未成交死單，自動發起撤單重評估，釋放保證金並保持資金流動性。
+- **⚡ 實時報價容錯與前台即時指標綁定 (`app.py` & `scripts/daemon_auto_trader.py`)**：
+  - 強化 Tick 報價提取之 NaN 容錯機制；將平台頂部導覽列之資產淨值、當日損益與保證金佔用率即時動態綁定至 live TWS 帳戶資料。
+
+---
+
 ## [1.13.0] - 2026-11-11
 
 ### 🤖 里程碑：全自動背景交易守護進程、解耦情緒核心與產業定價矩陣正式落地 (Autonomous Trading Daemon & Decoupled Quant Ecosystem)
