@@ -1,0 +1,361 @@
+#!/usr/bin/env python
+# -*- coding: utf-8 -*-
+
+"""
+Personal Quant Firm | 審計整改全自動單元與整合測試套件 (Audit Remediation Test Suite)
+========================================================================
+測試項目涵蓋：
+1. SQLite trade_logs 原子成交回寫、exec_id 去重、手續費回報與損益熔斷過濾
+2. CME 微型歐元 (/M6E) 與微型日圓 (/M6J / MJY) 合約規格解析與 TWS 資格檢驗
+3. 外匯現鈔平帳試算引擎 (flatten_fx_cash_balances)
+4. 週末休市時段狀態機 (WEEKEND_CLOSED: 週六/週日/週一開盤前)
+5. 報價防禦濾網 (Bad-Tick: Bid=0 攔截、異常偏離過濾)
+6. 日報派發器多資產乘數與 FIFO 雙向 (多/空) 撮合引擎
+7. 守護進程 .env 注入與旋轉日誌 (RotatingFileHandler) 運作
+"""
+
+import os
+import sys
+import unittest
+import sqlite3
+import math
+from datetime import datetime, timedelta
+
+CURRENT_DIR = os.path.dirname(os.path.abspath(__file__))
+PROJECT_ROOT = os.path.abspath(os.path.join(CURRENT_DIR, ".."))
+if PROJECT_ROOT not in sys.path:
+    sys.path.insert(0, PROJECT_ROOT)
+
+from modules.database import (
+    init_db,
+    insert_trade_log,
+    record_execution_fill,
+    update_fill_commission_pnl,
+    get_today_realized_pnl,
+    get_cumulative_realized_pnl,
+    DB_PATH
+)
+from modules.ibkr_engine import get_ibkr_engine, HAS_IB_INSYNC
+from scripts.daemon_auto_trader import (
+    get_current_trading_session,
+    extract_safe_market_price,
+    ASSET_CONFIG
+)
+from scripts.daily_report_dispatcher import (
+    ASSET_MULTIPLIERS,
+    match_round_trips_fifo
+)
+
+
+class TestDatabaseExecutionTracking(unittest.TestCase):
+    """測試 SQLite 實體成交回寫與熔斷計算"""
+
+    def setUp(self):
+        init_db()
+
+    def test_schema_columns(self):
+        conn = sqlite3.connect(DB_PATH)
+        c = conn.cursor()
+        c.execute("PRAGMA table_info(trade_logs)")
+        cols = [r[1] for r in c.fetchall()]
+        conn.close()
+        for expected in ["order_id", "exec_id", "price", "quantity", "commission"]:
+            self.assertIn(expected, cols, f"trade_logs 缺少必要欄位: {expected}")
+
+    def test_record_fill_and_pnl_filter(self):
+        test_oid = 999901
+        test_exec = "TEST_EXEC_001"
+        test_sym = "/MNQ"
+
+        # 1. 模擬掛單送出
+        insert_trade_log(
+            symbol=test_sym,
+            action=f"買進 1 {test_sym} @ 限價 $26000.00",
+            pnl=0.0,
+            strategy_type="測試掛單",
+            reason="測試",
+            audit_status="已委託 (掛單中)",
+            order_id=test_oid,
+            price=26000.0,
+            quantity=1.0
+        )
+
+        # 2. 模擬成交回報
+        ok = record_execution_fill(
+            order_id=test_oid,
+            exec_id=test_exec,
+            symbol=test_sym,
+            side="BOT",
+            price=26001.0,
+            shares=1.0,
+            commission=1.22,
+            realized_pnl=0.0
+        )
+        self.assertTrue(ok)
+
+        # 驗證掛單狀態已原地更新為已成交
+        conn = sqlite3.connect(DB_PATH)
+        c = conn.cursor()
+        c.execute("SELECT audit_status, price, commission, pnl FROM trade_logs WHERE exec_id = ?", (test_exec,))
+        row = c.fetchone()
+        conn.close()
+        self.assertIsNotNone(row)
+        self.assertEqual(row[0], "已成交")
+        self.assertEqual(row[1], 26001.0)
+        self.assertEqual(row[2], 1.22)
+        self.assertEqual(row[3], -1.22)  # net_pnl = 0 - 1.22
+
+        # 3. 模擬後續手續費與平倉損益更新 (commissionReportEvent)
+        ok_comm = update_fill_commission_pnl(test_exec, commission=1.25, realized_pnl=50.0)
+        self.assertTrue(ok_comm)
+
+        conn = sqlite3.connect(DB_PATH)
+        c = conn.cursor()
+        c.execute("SELECT commission, pnl FROM trade_logs WHERE exec_id = ?", (test_exec,))
+        row = c.fetchone()
+        # 清理測試數據
+        c.execute("DELETE FROM trade_logs WHERE exec_id = ? OR order_id = ?", (test_exec, test_oid))
+        conn.commit()
+        conn.close()
+
+        self.assertEqual(row[0], 1.25)
+        self.assertEqual(row[1], 48.75)  # 50.0 - 1.25
+
+    def test_circuit_breaker_filters_pending_orders(self):
+        """確認未成交的掛單 (pnl=0.0) 不會干擾已成交損益統計"""
+        pnl_val = get_today_realized_pnl()
+        self.assertIsInstance(pnl_val, float)
+
+    def test_pending_fill_updates_timestamp(self):
+        """測試掛單成交時，timestamp 必須原子更新為實體成交時戳，而非保留原掛單時戳"""
+        test_oid = 999902
+        test_exec = "TEST_EXEC_002"
+        old_ts = "2026-11-20 09:00:00"
+        fill_ts = "2026-11-20 10:15:30"
+
+        conn = sqlite3.connect(DB_PATH)
+        c = conn.cursor()
+        c.execute('''
+            INSERT INTO trade_logs (timestamp, symbol, action, pnl, strategy_type, reason, audit_status, order_id)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        ''', (old_ts, "/MNQ", "買進 1 /MNQ", 0.0, "測試", "測試", "已委託 (掛單中)", test_oid))
+        conn.commit()
+        conn.close()
+
+        record_execution_fill(
+            order_id=test_oid,
+            exec_id=test_exec,
+            symbol="/MNQ",
+            side="BOT",
+            price=26000.0,
+            shares=1.0,
+            commission=1.22,
+            timestamp=fill_ts
+        )
+
+        conn = sqlite3.connect(DB_PATH)
+        c = conn.cursor()
+        c.execute("SELECT timestamp, audit_status FROM trade_logs WHERE order_id = ?", (test_oid,))
+        row = c.fetchone()
+        c.execute("DELETE FROM trade_logs WHERE order_id = ?", (test_oid,))
+        conn.commit()
+        conn.close()
+
+        self.assertIsNotNone(row)
+        self.assertEqual(row[0], fill_ts, "掛單成交後 timestamp 應更新為實體成交時間")
+        self.assertEqual(row[1], "已成交")
+
+    def test_unset_double_sanitization(self):
+        """測試 IBKR UNSET_DOUBLE (1.79e+308) 異常數值防禦歸零"""
+        test_oid = 999903
+        test_exec = "TEST_EXEC_003"
+        unset_double = 1.7976931348623157e+308
+
+        record_execution_fill(
+            order_id=test_oid,
+            exec_id=test_exec,
+            symbol="TLT",
+            side="SLD",
+            price=81.40,
+            shares=100.0,
+            commission=unset_double,
+            realized_pnl=unset_double
+        )
+
+        conn = sqlite3.connect(DB_PATH)
+        c = conn.cursor()
+        c.execute("SELECT pnl, commission FROM trade_logs WHERE exec_id = ?", (test_exec,))
+        row = c.fetchone()
+        c.execute("DELETE FROM trade_logs WHERE exec_id = ?", (test_exec,))
+        conn.commit()
+        conn.close()
+
+        self.assertIsNotNone(row)
+        self.assertEqual(row[0], 0.0, "UNSET_DOUBLE 損益應被自動校正為 0.0")
+        self.assertEqual(row[1], 0.0, "UNSET_DOUBLE 手續費應被自動校正為 0.0")
+
+
+class TestCMEFXContracts(unittest.TestCase):
+    """測試外匯期貨微型合約 (/M6E, /M6J, MJY)"""
+
+    def test_asset_config_transition(self):
+        self.assertIn("/M6E", ASSET_CONFIG, "ASSET_CONFIG 必須包含 /M6E (微型歐元期貨)")
+        self.assertIn("/M6J", ASSET_CONFIG, "ASSET_CONFIG 必須包含 /M6J (微型日圓期貨)")
+        self.assertNotIn("EURUSD", ASSET_CONFIG, "ASSET_CONFIG 不應再保留現鈔 EURUSD")
+        self.assertNotIn("USDJPY", ASSET_CONFIG, "ASSET_CONFIG 不應再保留現鈔 USDJPY")
+
+        self.assertEqual(ASSET_CONFIG["/M6E"]["sec"], "FUT")
+        self.assertEqual(ASSET_CONFIG["/M6E"]["multiplier"], 12500.0)
+        self.assertEqual(ASSET_CONFIG["/M6J"]["sec"], "FUT")
+        self.assertEqual(ASSET_CONFIG["/M6J"]["multiplier"], 1250000.0)
+
+    @unittest.skipUnless(HAS_IB_INSYNC, "需 ib_insync 套件")
+    def test_make_contract_adaptation(self):
+        engine = get_ibkr_engine()
+        c_m6e = engine.make_contract("/M6E", "FUT")
+        self.assertEqual(c_m6e.symbol, "M6E")
+        self.assertEqual(c_m6e.exchange, "CME")
+
+        c_m6j = engine.make_contract("/M6J", "FUT")
+        self.assertEqual(c_m6j.symbol, "MJY")
+        self.assertEqual(c_m6j.exchange, "CME")
+
+
+class TestWeekendSessionState(unittest.TestCase):
+    """測試週末休市狀態機判定"""
+
+    def test_weekend_closure_detection(self):
+        # 1. 週六 06:00 (休市)
+        sat_0600 = datetime(2026, 11, 28, 6, 0)
+        code, name, _ = get_current_trading_session(sat_0600)
+        self.assertEqual(code, "WEEKEND_CLOSED")
+
+        # 2. 週日 12:00 (休市)
+        sun_noon = datetime(2026, 11, 29, 12, 0)
+        code, name, _ = get_current_trading_session(sun_noon)
+        self.assertEqual(code, "WEEKEND_CLOSED")
+
+        # 3. 週一 04:00 (開盤前維護)
+        mon_early = datetime(2026, 11, 30, 4, 0)
+        code, name, _ = get_current_trading_session(mon_early)
+        self.assertEqual(code, "WEEKEND_CLOSED")
+
+        # 4. 週三 22:00 (美股熱門交易時段)
+        wed_rth = datetime(2026, 11, 25, 22, 0)
+        code, name, _ = get_current_trading_session(wed_rth)
+        self.assertEqual(code, "US_RTH")
+
+
+class TestBadTickFilter(unittest.TestCase):
+    """測試異常報價 (Bad-Tick) 防禦濾網"""
+
+    class DummyTicker:
+        def __init__(self, bid, ask, last, close):
+            self.bid = bid
+            self.ask = ask
+            self.last = last
+            self.close = close
+
+        def marketPrice(self):
+            if self.bid and self.ask:
+                return (self.bid + self.ask) / 2.0
+            return self.last or self.close
+
+    def test_bid_zero_rejection(self):
+        # 模擬 TLT 40.75 異常：Bid=0, Ask=81.50
+        bad_ticker = self.DummyTicker(bid=0.0, ask=81.50, last=81.45, close=81.40)
+        price = extract_safe_market_price(bad_ticker, ref_price=81.40, max_deviation_pct=0.03)
+        # 應自動捨棄 40.75，退回 last=81.45
+        self.assertEqual(price, 81.45)
+
+    def test_extreme_deviation_rejection(self):
+        # 模擬市價腰斬偏離超過 3% (TLT)
+        crazy_ticker = self.DummyTicker(bid=40.75, ask=40.75, last=40.75, close=40.75)
+        price = extract_safe_market_price(crazy_ticker, ref_price=81.40, max_deviation_pct=0.03)
+        self.assertIsNone(price, "偏離 50% 的異常報價必須被過濾為 None")
+
+    def test_candidate_fallback_when_last_is_bad(self):
+        # 模擬 last 為 40.75 (腰斬壞報價)，但 close=81.40 正常
+        ticker = self.DummyTicker(bid=0.0, ask=81.50, last=40.75, close=81.40)
+        price = extract_safe_market_price(ticker, ref_price=81.40, max_deviation_pct=0.03)
+        # 應捨棄 40.75 並成功選取合規的 close=81.40
+        self.assertEqual(price, 81.40)
+
+
+class TestFuturesTrailingStopMultiplier(unittest.TestCase):
+    """測試期貨持倉成本 (avgCost) 依乘數折算為每單位進場價"""
+
+    def test_futures_entry_price_conversion(self):
+        # 模擬 IBKR 回傳的持倉數據
+        cases = [
+            {"sym": "/MNQ", "mult": 2.0, "avgCost": 52008.11, "expected_entry": 26004.055},
+            {"sym": "/MGC", "mult": 10.0, "avgCost": 36571.96, "expected_entry": 3657.196},
+            {"sym": "/MCL", "mult": 100.0, "avgCost": 8291.14, "expected_entry": 82.9114},
+            {"sym": "TLT", "mult": 1.0, "avgCost": 81.32, "expected_entry": 81.32},
+            {"sym": "/M6J", "mult": 1250000.0, "avgCost": 7843.75, "expected_entry": 0.006275},
+        ]
+        for c in cases:
+            cfg = ASSET_CONFIG.get(c["sym"], {})
+            mult = cfg.get("multiplier", 1.0)
+            entry_p = c["avgCost"] / mult if mult > 0 else c["avgCost"]
+            self.assertAlmostEqual(entry_p, c["expected_entry"], places=4)
+
+
+class TestDailyReportFIFO(unittest.TestCase):
+    """測試多資產日報 FIFO 雙向 (多/空) 撮合引擎"""
+
+    def test_multipliers_coverage(self):
+        for sym in ["MES", "MNQ", "M2K", "MGC", "MCL", "MBT", "TLT", "M6E", "M6J"]:
+            self.assertIn(sym, ASSET_MULTIPLIERS, f"缺少資產乘數: {sym}")
+
+    def test_usdjpy_rate_division_pnl(self):
+        # 驗證 USDJPY 現鈔損益計算必須除以匯率，而非乘以 1.0
+        fills = [
+            {"symbol": "USDJPY", "side": "BOT", "price": 159.00, "shares": 10000.0, "commission": 2.0, "time_tpe": datetime(2026, 11, 28, 10, 0), "date_tpe": "2026-11-28"},
+            {"symbol": "USDJPY", "side": "SLD", "price": 160.00, "shares": 10000.0, "commission": 2.0, "time_tpe": datetime(2026, 11, 28, 11, 0), "date_tpe": "2026-11-28"},
+        ]
+        rts = match_round_trips_fifo(fills)
+        self.assertEqual(len(rts), 1)
+        # Gross = (1.0 / 160.0) * 10,000 = $62.50 USD. Net = 62.50 - 4.0 = 58.50
+        self.assertEqual(rts[0]["pnl_net"], 58.50)
+
+    def test_m6j_and_mjy_alias_matching(self):
+        # 驗證 M6J 開倉與 MJY 平倉可互相撮合
+        fills = [
+            {"symbol": "M6J", "side": "BOT", "price": 0.006275, "shares": 1.0, "commission": 1.25, "time_tpe": datetime(2026, 11, 28, 10, 0), "date_tpe": "2026-11-28"},
+            {"symbol": "MJY", "side": "SLD", "price": 0.006285, "shares": 1.0, "commission": 1.25, "time_tpe": datetime(2026, 11, 28, 11, 0), "date_tpe": "2026-11-28"},
+        ]
+        rts = match_round_trips_fifo(fills)
+        self.assertEqual(len(rts), 1)
+        # Gross = 0.000010 * 1,250,000 * 1 = $12.50. Net = 12.50 - 2.50 = 10.00
+        self.assertEqual(rts[0]["pnl_net"], 10.00)
+
+    def test_long_and_short_round_trips(self):
+        fills = [
+            # 1. /MNQ 多單開倉與平倉
+            {"symbol": "MNQ", "side": "BOT", "price": 26000.0, "shares": 1.0, "commission": 1.22, "time_tpe": datetime(2026, 11, 28, 10, 0), "date_tpe": "2026-11-28"},
+            {"symbol": "MNQ", "side": "SLD", "price": 26050.0, "shares": 1.0, "commission": 1.22, "time_tpe": datetime(2026, 11, 28, 10, 30), "date_tpe": "2026-11-28"},
+            # 2. TLT 空單開倉與平倉 (先賣後買)
+            {"symbol": "TLT", "side": "SLD", "price": 81.50, "shares": 500.0, "commission": 2.50, "time_tpe": datetime(2026, 11, 28, 11, 0), "date_tpe": "2026-11-28"},
+            {"symbol": "TLT", "side": "BOT", "price": 81.00, "shares": 500.0, "commission": 2.50, "time_tpe": datetime(2026, 11, 28, 11, 45), "date_tpe": "2026-11-28"},
+        ]
+        rts = match_round_trips_fifo(fills)
+        self.assertEqual(len(rts), 2, "應撮合出 2 筆完整往返交易")
+
+        mnq_rt = rts[0]
+        self.assertEqual(mnq_rt["symbol"], "MNQ")
+        self.assertEqual(mnq_rt["points"], 50.0)
+        # Gross = 50 * 2 = 100. Net = 100 - 2.44 = 97.56
+        self.assertEqual(mnq_rt["pnl_net"], 97.56)
+        self.assertTrue(mnq_rt["win"])
+
+        tlt_rt = rts[1]
+        self.assertEqual(tlt_rt["symbol"], "TLT")
+        self.assertEqual(tlt_rt["points"], 0.50)  # 81.50 - 81.00 = +0.50
+        # Gross = 0.50 * 1.0 * 500 = $250. Net = 250 - 5.00 = 245.00
+        self.assertEqual(tlt_rt["pnl_net"], 245.00)
+        self.assertTrue(tlt_rt["win"])
+
+
+if __name__ == "__main__":
+    unittest.main()

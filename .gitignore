@@ -43,4 +43,5 @@ desktop.ini
 .vscode/
 .idea/
 *.log
+*.log.*
 daemon_status.json

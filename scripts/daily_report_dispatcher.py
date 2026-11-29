@@ -60,61 +60,209 @@ def get_news_summary_for_date(date_str: str) -> Dict[str, Any]:
     return result
 
 
-def get_trades_for_date(date_str: str) -> Dict[str, Any]:
-    """解析指定台北日期的實體成交紀錄與往返損益"""
-    trades_path = os.path.join(PROJECT_ROOT, "scripts", "trades_history.json")
-    if not os.path.exists(trades_path):
-        return {"trades": [], "round_trips": [], "metrics": {}}
+ASSET_MULTIPLIERS = {
+    "MES": 5.0,
+    "MNQ": 2.0,
+    "M2K": 5.0,
+    "MGC": 10.0,
+    "GC": 100.0,
+    "MCL": 100.0,
+    "CL": 1000.0,
+    "MBT": 0.1,
+    "TLT": 1.0,
+    "M6E": 12500.0,
+    "6E": 125000.0,
+    "M6J": 1250000.0,
+    "MJY": 1250000.0,
+    "6J": 12500000.0,
+    "EURUSD": 1.0,
+    "USDJPY": 1.0,
+    "UNKNOWN": 1.0
+}
 
-    with open(trades_path, "r", encoding="utf-8") as f:
-        data = json.load(f)
 
-    # 轉為台北時區 (+8h)
-    all_fills = []
-    for dt_utc, fill_list in data.items():
-        for fill in fill_list:
-            t_utc = datetime.strptime(fill["time"], "%Y-%m-%d %H:%M:%S")
-            t_tpe = t_utc + timedelta(hours=8)
-            f_copy = dict(fill)
-            f_copy["time_tpe"] = t_tpe
-            f_copy["date_tpe"] = t_tpe.strftime("%Y-%m-%d")
-            all_fills.append(f_copy)
+def load_all_fills_from_db_or_file() -> List[Dict[str, Any]]:
+    """
+    從 SQLite quant_firm.db 中的 trade_logs 讀取真實成交回報，若無成交則備援讀取 trades_history.json
+    回傳標準格式之成交清單:
+    [{'symbol': str, 'side': 'BOT'|'SLD', 'price': float, 'shares': float, 'commission': float, 'time_tpe': datetime, 'date_tpe': str, 'pnl': float}]
+    """
+    db_path = os.path.join(PROJECT_ROOT, "modules", "quant_firm.db")
+    fills = []
 
-    all_fills.sort(key=lambda x: x["time_tpe"])
-    day_fills = [f for f in all_fills if f["date_tpe"] == date_str]
+    if os.path.exists(db_path):
+        try:
+            conn = sqlite3.connect(db_path)
+            conn.row_factory = sqlite3.Row
+            cur = conn.cursor()
+            cur.execute("""
+                SELECT timestamp, symbol, action, pnl, audit_status, price, quantity, commission
+                FROM trade_logs
+                WHERE audit_status LIKE '%成交%'
+                ORDER BY timestamp ASC, id ASC
+            """)
+            rows = cur.fetchall()
+            conn.close()
 
-    # FIFO 配對計算
-    multipliers = {"MES": 5.0, "MNQ": 2.0, "UNKNOWN": 1.0}
-    inventory = {"MES": [], "MNQ": []}
+            import re
+            for r in rows:
+                ts_str = r["timestamp"]
+                try:
+                    t_tpe = datetime.strptime(ts_str, "%Y-%m-%d %H:%M:%S")
+                except Exception:
+                    continue
+
+                act = str(r["action"] or "")
+                side = "BOT" if any(w in act for w in ["買進", "BOT", "BUY"]) else "SLD"
+
+                sym = str(r["symbol"] or "").replace("/", "").strip()
+                if sym == "M6J":
+                    sym = "MJY"
+
+                price = float(r["price"] or 0.0)
+                if price <= 0:
+                    m_p = re.search(r"@ (?:成交價 )?\$?([0-9.]+)", act)
+                    if m_p:
+                        price = float(m_p.group(1))
+
+                qty = float(r["quantity"] or 0.0)
+                if qty <= 0:
+                    m_q = re.search(r"(?:買進|賣出|BOT|SLD|BUY|SELL|市價單 \w+) ([0-9.]+)", act)
+                    if m_q:
+                        qty = float(m_q.group(1))
+                    else:
+                        qty = 1.0
+
+                comm = float(r["commission"] or 0.0)
+                pnl = float(r["pnl"] or 0.0)
+
+                fills.append({
+                    "symbol": sym,
+                    "side": side,
+                    "price": price,
+                    "shares": qty,
+                    "commission": comm,
+                    "pnl": pnl,
+                    "time_tpe": t_tpe,
+                    "date_tpe": t_tpe.strftime("%Y-%m-%d")
+                })
+        except Exception as e:
+            print(f"[Warning] 讀取 SQLite trade_logs 失敗: {e}")
+
+    # 若 SQLite 尚無成交紀錄，讀取舊版 trades_history.json 作為冷啟動備援
+    if not fills:
+        trades_path = os.path.join(PROJECT_ROOT, "scripts", "trades_history.json")
+        if os.path.exists(trades_path):
+            try:
+                with open(trades_path, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                for dt_utc, fill_list in data.items():
+                    for fill in fill_list:
+                        t_utc = datetime.strptime(fill["time"], "%Y-%m-%d %H:%M:%S")
+                        t_tpe = t_utc + timedelta(hours=8)
+                        f_copy = dict(fill)
+                        f_copy["symbol"] = f_copy["symbol"].replace("/", "").strip()
+                        f_copy["time_tpe"] = t_tpe
+                        f_copy["date_tpe"] = t_tpe.strftime("%Y-%m-%d")
+                        f_copy["shares"] = float(f_copy.get("shares", 1.0))
+                        f_copy["commission"] = float(f_copy.get("commission", 1.22))
+                        fills.append(f_copy)
+            except Exception as fe:
+                print(f"[Warning] 讀取備援 trades_history.json 失敗: {fe}")
+
+    fills.sort(key=lambda x: x["time_tpe"])
+    return fills
+
+
+def match_round_trips_fifo(all_fills: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """
+    通用 FIFO 往返撮合引擎：
+    支援 9 大多元資產類別（微型期貨、美債現貨、外匯），支援多頭（先買後賣）與空頭（先賣後買）雙向往返匹配。
+    """
+    inventory: Dict[str, List[Dict[str, Any]]] = {}
     closed_round_trips = []
 
     for f in all_fills:
-        sym = f["symbol"]
+        sym = f["symbol"].replace("/", "").strip()
+        if sym == "M6J":
+            sym = "MJY"
         if sym not in inventory:
-            continue
-        mult = multipliers.get(sym, 1.0)
-        if f["side"] == "BOT":
-            inventory[sym].append({"price": f["price"], "time": f["time_tpe"]})
-        elif f["side"] == "SLD":
-            if inventory[sym]:
-                entry = inventory[sym].pop(0)
-                pts = f["price"] - entry["price"]
-                pnl_gross = pts * mult
-                comm = 1.22
-                pnl_net = pnl_gross - comm
-                rt = {
-                    "symbol": sym,
-                    "entry_time": entry["time"].strftime("%H:%M:%S"),
-                    "exit_time": f["time_tpe"].strftime("%H:%M:%S"),
-                    "date": f["date_tpe"],
-                    "entry_price": entry["price"],
-                    "exit_price": f["price"],
-                    "points": pts,
-                    "pnl_net": pnl_net,
-                    "win": pnl_net > 0
-                }
-                if f["date_tpe"] == date_str:
-                    closed_round_trips.append(rt)
+            inventory[sym] = []
+
+        mult = ASSET_MULTIPLIERS.get(sym, 1.0)
+        cur_side = f["side"]
+        cur_price = f["price"]
+        cur_shares = f.get("shares", 1.0)
+        cur_time = f["time_tpe"]
+        cur_date = f["date_tpe"]
+        cur_comm = f.get("commission", 1.22)
+
+        # 若當前為 SLD，匹配庫存中的 BOT (平多)
+        # 若當前為 BOT，匹配庫存中的 SLD (平空)
+        opp_side = "BOT" if cur_side == "SLD" else "SLD"
+
+        remaining_shares = cur_shares
+        while inventory[sym] and inventory[sym][0]["side"] == opp_side and remaining_shares > 0:
+            open_lot = inventory[sym][0]
+            matched_qty = min(open_lot["shares"], remaining_shares)
+
+            # 計算點數損益: 多單 (平倉價 - 開倉價); 空單 (開倉價 - 平倉價)
+            if opp_side == "BOT":
+                pts = cur_price - open_lot["price"]
+            else:
+                pts = open_lot["price"] - cur_price
+
+            # 在 USD/JPY (美元為基準貨幣) 現鈔外匯中，點數 pts 為日圓單位，需除以匯率換算為美元損益
+            if sym == "USDJPY":
+                rate = max(cur_price, 1.0)
+                gross_pnl = (pts / rate) * matched_qty
+            else:
+                gross_pnl = pts * mult * matched_qty
+
+            lot_comm = open_lot["commission"] * (matched_qty / max(open_lot["orig_shares"], 1e-6)) + cur_comm * (matched_qty / max(cur_shares, 1e-6))
+            net_pnl = gross_pnl - lot_comm
+
+            rt = {
+                "symbol": sym,
+                "entry_time": open_lot["time"].strftime("%H:%M:%S"),
+                "exit_time": cur_time.strftime("%H:%M:%S"),
+                "date": cur_date,
+                "entry_price": open_lot["price"],
+                "exit_price": cur_price,
+                "shares": matched_qty,
+                "points": pts,
+                "pnl_net": round(net_pnl, 2),
+                "win": net_pnl > 0
+            }
+            closed_round_trips.append(rt)
+
+            open_lot["shares"] -= matched_qty
+            remaining_shares -= matched_qty
+
+            if open_lot["shares"] <= 1e-6:
+                inventory[sym].pop(0)
+
+        # 若還有剩餘口數未撮合，作為新開倉加入庫存
+        if remaining_shares > 1e-6:
+            inventory[sym].append({
+                "side": cur_side,
+                "price": cur_price,
+                "shares": remaining_shares,
+                "orig_shares": remaining_shares,
+                "commission": cur_comm * (remaining_shares / cur_shares),
+                "time": cur_time,
+                "date": cur_date
+            })
+
+    return closed_round_trips
+
+
+def get_trades_for_date(date_str: str) -> Dict[str, Any]:
+    """解析指定台北日期的實體成交紀錄與往返損益 (連接 SQLite trade_logs)"""
+    all_fills = load_all_fills_from_db_or_file()
+    day_fills = [f for f in all_fills if f["date_tpe"] == date_str]
+    all_round_trips = match_round_trips_fifo(all_fills)
+    closed_round_trips = [r for r in all_round_trips if r["date"] == date_str]
 
     total_net = sum(r["pnl_net"] for r in closed_round_trips)
     wins = len([r for r in closed_round_trips if r["win"]])
@@ -124,7 +272,7 @@ def get_trades_for_date(date_str: str) -> Dict[str, Any]:
     losses_pnl = abs(sum(r["pnl_net"] for r in closed_round_trips if not r["win"]))
     profit_factor = (wins_pnl / losses_pnl) if losses_pnl > 0 else (999.0 if wins_pnl > 0 else 0.0)
 
-    # 若該日無平倉（例如持倉中），提取當日委託狀態
+    # 提取當前 NAV
     status_path = os.path.join(PROJECT_ROOT, "daemon_status.json")
     cur_nav = 1000000.0
     if os.path.exists(status_path):
@@ -186,13 +334,14 @@ def build_html_report(date_str: str, news: Dict[str, Any], trades_data: Dict[str
     trades_rows = ""
     for r in trades_data["round_trips"][:15]:
         row_color = "#10b981" if r["win"] else "#ef4444"
+        dec = 7 if any(k in r['symbol'] for k in ['M6J', 'MJY', '6J']) else (4 if any(k in r['symbol'] for k in ['M6E', '6E', 'EUR']) else 2)
         trades_rows += f"""
         <tr style="border-bottom: 1px solid #e2e8f0; font-size: 13px;">
             <td style="padding: 8px 12px; font-weight: bold;">{r['symbol']}</td>
             <td style="padding: 8px 12px; color: #64748b;">{r['entry_time']} &rarr; {r['exit_time']}</td>
-            <td style="padding: 8px 12px;">{r['entry_price']:.2f}</td>
-            <td style="padding: 8px 12px;">{r['exit_price']:.2f}</td>
-            <td style="padding: 8px 12px; color: {row_color}; font-weight: bold;">{r['points']:+.2f} pt</td>
+            <td style="padding: 8px 12px;">{r['entry_price']:.{dec}f}</td>
+            <td style="padding: 8px 12px;">{r['exit_price']:.{dec}f}</td>
+            <td style="padding: 8px 12px; color: {row_color}; font-weight: bold;">{r['points']:+.{dec}f} pt</td>
             <td style="padding: 8px 12px; color: {row_color}; font-weight: bold;">${r['pnl_net']:+,.2f}</td>
         </tr>
         """
@@ -336,60 +485,19 @@ def dispatch_daily_report(date_str: str) -> bool:
 
 
 def get_weekly_trades(end_date_str: str) -> Dict[str, Any]:
-    """解析指定週日往前推算 7 天之整週實體成交與品種表現矩陣"""
-    trades_path = os.path.join(PROJECT_ROOT, "scripts", "trades_history.json")
-    if not os.path.exists(trades_path):
-        return {"trades": [], "round_trips": [], "by_symbol": {}, "metrics": {}}
-
-    with open(trades_path, "r", encoding="utf-8") as f:
-        data = json.load(f)
-
-    all_fills = []
-    for dt_utc, fill_list in data.items():
-        for fill in fill_list:
-            t_utc = datetime.strptime(fill["time"], "%Y-%m-%d %H:%M:%S")
-            t_tpe = t_utc + timedelta(hours=8)
-            f_copy = dict(fill)
-            f_copy["time_tpe"] = t_tpe
-            f_copy["date_tpe"] = t_tpe.strftime("%Y-%m-%d")
-            all_fills.append(f_copy)
-
-    all_fills.sort(key=lambda x: x["time_tpe"])
-
+    """解析指定週日往前推算 7 天之整週實體成交與品種表現矩陣 (連接 SQLite trade_logs)"""
+    all_fills = load_all_fills_from_db_or_file()
     end_dt = datetime.strptime(end_date_str, "%Y-%m-%d").replace(hour=23, minute=59, second=59)
     start_dt = (end_dt - timedelta(days=6)).replace(hour=0, minute=0, second=0)
 
-    multipliers = {"MES": 5.0, "MNQ": 2.0, "UNKNOWN": 1.0}
-    inventory = {"MES": [], "MNQ": []}
-    closed_round_trips = []
+    start_date_s = start_dt.strftime("%Y-%m-%d")
+    end_date_s = end_dt.strftime("%Y-%m-%d")
 
-    for f in all_fills:
-        sym = f["symbol"]
-        if sym not in inventory:
-            continue
-        mult = multipliers.get(sym, 1.0)
-        if f["side"] == "BOT":
-            inventory[sym].append({"price": f["price"], "time": f["time_tpe"]})
-        elif f["side"] == "SLD":
-            if inventory[sym]:
-                entry = inventory[sym].pop(0)
-                pts = f["price"] - entry["price"]
-                pnl_gross = pts * mult
-                comm = 1.22
-                pnl_net = pnl_gross - comm
-                rt = {
-                    "symbol": sym,
-                    "entry_time": entry["time"].strftime("%m/%d %H:%M"),
-                    "exit_time": f["time_tpe"].strftime("%m/%d %H:%M"),
-                    "date": f["date_tpe"],
-                    "entry_price": entry["price"],
-                    "exit_price": f["price"],
-                    "points": pts,
-                    "pnl_net": pnl_net,
-                    "win": pnl_net > 0
-                }
-                if start_dt <= f["time_tpe"] <= end_dt:
-                    closed_round_trips.append(rt)
+    all_round_trips = match_round_trips_fifo(all_fills)
+    closed_round_trips = [
+        r for r in all_round_trips
+        if start_date_s <= r["date"] <= end_date_s
+    ]
 
     total_net = sum(r["pnl_net"] for r in closed_round_trips)
     wins = len([r for r in closed_round_trips if r["win"]])
@@ -429,8 +537,8 @@ def get_weekly_trades(end_date_str: str) -> Dict[str, Any]:
             pass
 
     metrics = {
-        "start_date": start_dt.strftime("%Y-%m-%d"),
-        "end_date": end_dt.strftime("%Y-%m-%d"),
+        "start_date": start_date_s,
+        "end_date": end_date_s,
         "round_trips_count": len(closed_round_trips),
         "wins": wins,
         "losses": losses,
@@ -544,12 +652,13 @@ def build_weekly_html_report(end_date_str: str, news: Dict[str, Any], trades_dat
     sample_trades_rows = ""
     for r in trades_data["round_trips"][:12]:
         r_color = "#10b981" if r["win"] else "#ef4444"
+        dec = 7 if any(k in r['symbol'] for k in ['M6J', 'MJY', '6J']) else (4 if any(k in r['symbol'] for k in ['M6E', '6E', 'EUR']) else 2)
         sample_trades_rows += f"""
         <tr style="border-bottom: 1px solid #e2e8f0; font-size: 13px;">
             <td style="padding: 8px 12px; font-weight: bold;">{r['symbol']}</td>
             <td style="padding: 8px 12px; color: #64748b;">{r['exit_time']}</td>
-            <td style="padding: 8px 12px;">{r['entry_price']:.2f} &rarr; {r['exit_price']:.2f}</td>
-            <td style="padding: 8px 12px; color: {r_color}; font-weight: bold;">{r['points']:+.2f} pt</td>
+            <td style="padding: 8px 12px;">{r['entry_price']:.{dec}f} &rarr; {r['exit_price']:.{dec}f}</td>
+            <td style="padding: 8px 12px; color: {r_color}; font-weight: bold;">{r['points']:+.{dec}f} pt</td>
             <td style="padding: 8px 12px; color: {r_color}; font-weight: bold;">${r['pnl_net']:+,.2f}</td>
         </tr>
         """

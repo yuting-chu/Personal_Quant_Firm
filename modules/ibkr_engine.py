@@ -13,6 +13,7 @@ Personal Quant Firm | Interactive Brokers (IBKR) API 實盤/模擬交易引擎�
 """
 
 import logging
+import math
 from typing import Dict, Any, List, Optional
 import pandas as pd
 from datetime import datetime
@@ -59,6 +60,7 @@ class IBKREngine:
 
         if self.ib and self.ib.isConnected():
             self._connected = True
+            self._setup_event_handlers()
             return True
 
         # 自動防衝突候選 Client ID 清單
@@ -71,6 +73,7 @@ class IBKREngine:
                 if self.ib.isConnected():
                     self.client_id = cid
                     self._connected = True
+                    self._setup_event_handlers()
                     return True
             except Exception as e:
                 logger.warning(f"IBKR 連線重試 (clientId {cid}): {e}")
@@ -82,6 +85,163 @@ class IBKREngine:
 
         self._connected = False
         return False
+
+    def _setup_event_handlers(self):
+        """
+        掛載實盤/模擬成交與手續費監聽回調，保證成交事件即時回寫至 SQLite trade_logs
+        """
+        if not self.ib:
+            return
+        try:
+            if hasattr(self.ib, 'execDetailsEvent'):
+                if self._on_exec_details not in self.ib.execDetailsEvent:
+                    self.ib.execDetailsEvent += self._on_exec_details
+            if hasattr(self.ib, 'commissionReportEvent'):
+                if self._on_commission_report not in self.ib.commissionReportEvent:
+                    self.ib.commissionReportEvent += self._on_commission_report
+        except Exception as e:
+            logger.warning(f"掛載成交回調事件失敗: {e}")
+
+    def _on_exec_details(self, trade, fill):
+        """
+        接收 IBKR 實體成交回報 (Execution Details)
+        """
+        try:
+            execution = fill.execution
+            contract = fill.contract
+            comm_report = fill.commissionReport
+
+            exec_id = str(execution.execId)
+            order_id = int(execution.orderId)
+            price = float(execution.price)
+            shares = float(execution.shares)
+            side = str(execution.side)  # 'BOT' or 'SLD'
+            symbol = contract.symbol
+            if contract.secType in ["CONTFUT", "FUT"]:
+                symbol = f"/{symbol}"
+            elif contract.secType == "CASH":
+                symbol = f"{symbol}{contract.currency}"
+
+            # 提取成交時間戳
+            fill_time_str = None
+            if hasattr(execution, "time") and execution.time:
+                from datetime import timezone, timedelta
+                if isinstance(execution.time, datetime):
+                    if execution.time.tzinfo:
+                        fill_time_str = execution.time.astimezone(timezone(timedelta(hours=8))).strftime("%Y-%m-%d %H:%M:%S")
+                    else:
+                        fill_time_str = execution.time.strftime("%Y-%m-%d %H:%M:%S")
+                elif isinstance(execution.time, str):
+                    fill_time_str = str(execution.time)
+
+            comm_val = float(comm_report.commission) if (comm_report and comm_report.commission is not None) else 0.0
+            pnl_val = float(comm_report.realizedPNL) if (comm_report and comm_report.realizedPNL is not None) else 0.0
+            commission = 0.0 if (abs(comm_val) > 1e10) else comm_val
+            realized_pnl = 0.0 if (abs(pnl_val) > 1e10) else pnl_val
+
+            from modules.database import record_execution_fill
+            record_execution_fill(
+                order_id=order_id,
+                exec_id=exec_id,
+                symbol=symbol,
+                side=side,
+                price=price,
+                shares=shares,
+                commission=commission,
+                realized_pnl=realized_pnl,
+                timestamp=fill_time_str
+            )
+            logger.info(f"⚡ [IBKR 成交回報] {symbol} {side} {shares} @ ${price:.4f} (OrderID: {order_id}, ExecID: {exec_id})")
+        except Exception as e:
+            logger.error(f"處理成交回報失敗: {e}", exc_info=True)
+
+    def _on_commission_report(self, trade, fill, report):
+        """
+        接收手續費與已實現損益回報 (Commission & Realized PnL Report)
+        """
+        try:
+            exec_id = str(report.execId)
+            comm_val = float(report.commission or 0.0)
+            pnl_val = float(report.realizedPNL or 0.0)
+            commission = 0.0 if (abs(comm_val) > 1e10) else comm_val
+            realized_pnl = 0.0 if (abs(pnl_val) > 1e10) else pnl_val
+
+            from modules.database import update_fill_commission_pnl
+            update_fill_commission_pnl(
+                exec_id=exec_id,
+                commission=commission,
+                realized_pnl=realized_pnl
+            )
+            logger.info(f"💰 [IBKR 手續費與損益更新] ExecID {exec_id}: 手續費 ${commission:.2f}, 已實現損益 ${realized_pnl:+.2f}")
+        except Exception as e:
+            logger.error(f"處理手續費回報失敗: {e}", exc_info=True)
+
+    def sync_today_executions(self) -> int:
+        """
+        向 TWS 主動請求當日所有成交紀錄 (reqExecutions) 並回寫至 SQLite trade_logs
+        """
+        if not self.connect():
+            return 0
+        count = 0
+        try:
+            from ib_insync import ExecutionFilter
+            from modules.database import record_execution_fill
+            fills = self.ib.fills()
+            if not fills:
+                self.ib.reqExecutions(ExecutionFilter())
+                self.ib.sleep(0.8)
+                fills = self.ib.fills()
+
+            for fill in fills:
+                execution = fill.execution
+                contract = fill.contract
+                comm_report = fill.commissionReport
+
+                exec_id = str(execution.execId)
+                order_id = int(execution.orderId)
+                price = float(execution.price)
+                shares = float(execution.shares)
+                side = str(execution.side)
+                symbol = contract.symbol
+                if contract.secType in ["CONTFUT", "FUT"]:
+                    symbol = f"/{symbol}"
+                elif contract.secType == "CASH":
+                    symbol = f"{symbol}{contract.currency}"
+
+                fill_time_str = None
+                if hasattr(execution, "time") and execution.time:
+                    from datetime import timezone, timedelta
+                    if isinstance(execution.time, datetime):
+                        if execution.time.tzinfo:
+                            fill_time_str = execution.time.astimezone(timezone(timedelta(hours=8))).strftime("%Y-%m-%d %H:%M:%S")
+                        else:
+                            fill_time_str = execution.time.strftime("%Y-%m-%d %H:%M:%S")
+                    elif isinstance(execution.time, str):
+                        fill_time_str = str(execution.time)
+
+                comm_val = float(comm_report.commission) if (comm_report and comm_report.commission is not None) else 0.0
+                pnl_val = float(comm_report.realizedPNL) if (comm_report and comm_report.realizedPNL is not None) else 0.0
+                commission = 0.0 if (abs(comm_val) > 1e10) else comm_val
+                realized_pnl = 0.0 if (abs(pnl_val) > 1e10) else pnl_val
+
+                record_execution_fill(
+                    order_id=order_id,
+                    exec_id=exec_id,
+                    symbol=symbol,
+                    side=side,
+                    price=price,
+                    shares=shares,
+                    commission=commission,
+                    realized_pnl=realized_pnl,
+                    timestamp=fill_time_str
+                )
+                count += 1
+            if count > 0:
+                logger.info(f"✅ 成功同步當日 {count} 筆 IBKR 歷史成交回報至 SQLite trade_logs")
+            return count
+        except Exception as e:
+            logger.warning(f"同步當日成交回報異常: {e}")
+            return count
 
     def disconnect(self):
         """中斷連線"""
@@ -181,41 +341,45 @@ class IBKREngine:
 
     def make_contract(self, symbol: str, sec_type: str = "STK"):
         """
-        合約自動適配器 (美股 ETF, CME 微型期貨, COMEX 微型黃金, NYMEX 微型原油, 外匯)
+        合約自動適配器 (美股 ETF, CME 微型期貨, COMEX 微型黃金, NYMEX 微型原油, CME 微型外匯期貨, 現鈔外匯)
         """
         sym_clean = symbol.replace("/", "").strip().upper()
 
+        def _try_qualify(c):
+            if self.ib and self.ib.isConnected():
+                try:
+                    self.ib.qualifyContracts(c)
+                except Exception:
+                    pass
+            return c
+
         if sym_clean in ["MGC", "GC"]:
             # COMEX 微型黃金期貨連續合約 (MGC: 10 oz, GC: 100 oz)
-            c = ContFuture(sym_clean, "COMEX")
-            self.ib.qualifyContracts(c)
-            return c
+            return _try_qualify(ContFuture(sym_clean, "COMEX"))
         elif sym_clean in ["MCL", "CL"]:
             # NYMEX 微型原油期貨連續合約 (MCL: 100 桶, CL: 1,000 桶)
-            c = ContFuture(sym_clean, "NYMEX")
-            self.ib.qualifyContracts(c)
-            return c
+            return _try_qualify(ContFuture(sym_clean, "NYMEX"))
+        elif sym_clean in ["M6E", "6E"]:
+            # CME 微型歐元期貨連續合約 (M6E: 12,500 EUR, 以美元保證金計價，杜絕現鈔借貸)
+            return _try_qualify(ContFuture("M6E", "CME"))
+        elif sym_clean in ["M6J", "MJY", "6J", "J7"]:
+            # CME 微型日圓期貨連續合約 (MJY: 1,250,000 JPY, 以美元保證金計價，杜絕現鈔多頭)
+            return _try_qualify(ContFuture("MJY", "CME"))
         elif sec_type == "FUT" or sym_clean in ["MES", "MNQ", "M2K", "MBT"]:
             # CME 微型期貨連續合約 (MES: S&P, MNQ: 那指, M2K: 羅素2000, MBT: 比特幣)
-            c = ContFuture(sym_clean, "CME")
-            self.ib.qualifyContracts(c)
-            return c
+            return _try_qualify(ContFuture(sym_clean, "CME"))
         elif sec_type == "CASH" or sym_clean in ["USDJPY", "EURUSD", "GBPUSD", "AUDUSD"] or "EUR" in sym_clean or "JPY" in sym_clean:
-            c = Forex(sym_clean)
-            self.ib.qualifyContracts(c)
-            return c
+            return _try_qualify(Forex(sym_clean))
         elif sec_type == "BOND":
             if symbol.startswith("IBCID") or len(sym_clean) == 9:
                 c = Contract(secType="BOND", exchange="SMART", currency="USD")
                 c.cusip = symbol
             else:
                 c = Contract(secType="BOND", symbol=sym_clean, exchange="SMART", currency="USD")
-            return c
+            return _try_qualify(c)
         else:
             # 美股現貨 / ETF (包含 TLT, SPY, QQQ, AAPL 等)
-            c = Stock(sym_clean, "SMART", "USD")
-            self.ib.qualifyContracts(c)
-            return c
+            return _try_qualify(Stock(sym_clean, "SMART", "USD"))
 
     def place_bracket_order(
         self,
@@ -251,6 +415,11 @@ class IBKREngine:
                 "MCL": (0.01, 2),
                 "CL": (0.01, 2),
                 "TLT": (0.01, 2),
+                "M6E": (0.0001, 4),
+                "6E": (0.0001, 4),
+                "M6J": (0.0000005, 7),
+                "MJY": (0.0000005, 7),
+                "6J": (0.0000005, 7),
                 "USDJPY": (0.001, 3),
                 "EURUSD": (0.00005, 5)
             }
@@ -294,7 +463,10 @@ class IBKREngine:
                 pnl=0.0,
                 strategy_type="IBKR 模擬帳戶自動交易 (Bracket Order)",
                 reason=f"自動發單至帳戶 {self.ib.managedAccounts()}",
-                audit_status="已委託 (掛單中)"
+                audit_status="已委託 (掛單中)",
+                order_id=bracket[0].orderId,
+                price=entry_p,
+                quantity=quantity
             )
 
             return {
@@ -324,7 +496,9 @@ class IBKREngine:
                 pnl=0.0,
                 strategy_type="IBKR 市價下單",
                 reason="手動觸發市價執行",
-                audit_status="已送出"
+                audit_status="已送出",
+                order_id=trade.order.orderId,
+                quantity=quantity
             )
             return {"success": True, "msg": f"✅ 市價單已送出 (Order ID: {trade.order.orderId})"}
         except Exception as e:
@@ -606,6 +780,191 @@ class IBKREngine:
         except Exception as e:
             logger.debug(f"TWS VIX 期限結構查詢失敗: {e}")
             return {}
+
+    def flatten_fx_cash_balances(self, dry_run: bool = True) -> Dict[str, Any]:
+        """
+        【外匯現鈔餘額平帳與再平衡工具】
+        依據 IBKR Live AccountSummary / $LEDGER 查詢非 USD 現鈔餘額：
+        1. EUR 敞口平帳：
+           - 若 EUR 現金為負 (如 -60,000 EUR 借貸負債)：以市價買入 EUR.USD，歸還歐元借貸，停止利息磨損。
+           - 若 EUR 現金為正 (如 +50,000 EUR 多頭)：以市價賣出 EUR.USD，換回美元現金。
+        2. JPY 敞口平帳：
+           - 若 JPY 現金為正 (如 +18,949,770 JPY 多頭)：以當前 USD/JPY 匯率買入 USD.JPY (賣出 JPY 換回 USD)，淨敞口歸零。
+           - 若 JPY 現金為負 (如 -10,000,000 JPY 借貸負債)：以當前 USD/JPY 匯率賣出 USD.JPY (以 USD 買回 JPY 償還負債)。
+        
+        Args:
+            dry_run: True 時僅試算回報，不實際發送訂單；False 時發送 IDEALPRO CASH 委託執行平帳並記帳。
+        """
+        if not self.connect():
+            return {"success": False, "msg": "無法連線至本地 TWS (Port 7497)"}
+
+        try:
+            results = {"dry_run": dry_run, "actions": [], "errors": []}
+            account_values = self.ib.accountValues()
+            
+            eur_cash = 0.0
+            jpy_cash = 0.0
+            for v in account_values:
+                if v.tag in ["CashBalance", "TotalCashBalance", "$LEDGER-TotalCashBalance"]:
+                    if v.currency == "EUR":
+                        try:
+                            eur_cash = float(v.value)
+                        except Exception:
+                            pass
+                    elif v.currency == "JPY":
+                        try:
+                            jpy_cash = float(v.value)
+                        except Exception:
+                            pass
+
+            logger.info(f"💵 [外匯現金敞口掃描] EUR 餘額: {eur_cash:,.2f} EUR | JPY 餘額: {jpy_cash:,.0f} JPY")
+
+            # 1. 處理 EUR 敞口 (門檻 ±100 EUR)
+            if eur_cash < -100:
+                rebalance_eur_qty = int(abs(eur_cash))
+                action_info = {
+                    "currency": "EUR",
+                    "current_balance": eur_cash,
+                    "target_action": "BUY",
+                    "contract": "EURUSD",
+                    "quantity": rebalance_eur_qty,
+                    "description": f"買入 {rebalance_eur_qty:,} EUR.USD 以平掉 -{rebalance_eur_qty:,} EUR 借貸負債"
+                }
+                if not dry_run:
+                    contract = Forex("EURUSD")
+                    self.ib.qualifyContracts(contract)
+                    order = MarketOrder("BUY", rebalance_eur_qty)
+                    trade = self.ib.placeOrder(contract, order)
+                    action_info["order_id"] = trade.order.orderId
+                    action_info["status"] = "Order Placed"
+                    insert_trade_log(
+                        symbol="EURUSD",
+                        action=f"外匯平帳買進 {rebalance_eur_qty} EURUSD (歸還借貸)",
+                        pnl=0.0,
+                        strategy_type="外匯現鈔平帳再平衡",
+                        reason=f"消除負歐元現金敞口 ({eur_cash:,.2f} EUR)",
+                        audit_status="已送出",
+                        order_id=trade.order.orderId,
+                        quantity=rebalance_eur_qty
+                    )
+                    logger.info(f"✅ 已送出 EUR 平帳單: BUY {rebalance_eur_qty} EURUSD (OrderID: {trade.order.orderId})")
+                else:
+                    action_info["status"] = "Dry-run Preview"
+                results["actions"].append(action_info)
+            elif eur_cash > 100:
+                rebalance_eur_qty = int(eur_cash)
+                action_info = {
+                    "currency": "EUR",
+                    "current_balance": eur_cash,
+                    "target_action": "SELL",
+                    "contract": "EURUSD",
+                    "quantity": rebalance_eur_qty,
+                    "description": f"賣出 {rebalance_eur_qty:,} EUR.USD 換回美元現鈔"
+                }
+                if not dry_run:
+                    contract = Forex("EURUSD")
+                    self.ib.qualifyContracts(contract)
+                    order = MarketOrder("SELL", rebalance_eur_qty)
+                    trade = self.ib.placeOrder(contract, order)
+                    action_info["order_id"] = trade.order.orderId
+                    action_info["status"] = "Order Placed"
+                    insert_trade_log(
+                        symbol="EURUSD",
+                        action=f"外匯平帳賣出 {rebalance_eur_qty} EURUSD (換回美元)",
+                        pnl=0.0,
+                        strategy_type="外匯現鈔平帳再平衡",
+                        reason=f"結清歐元多頭現金敞口 (+{eur_cash:,.2f} EUR)",
+                        audit_status="已送出",
+                        order_id=trade.order.orderId,
+                        quantity=rebalance_eur_qty
+                    )
+                    logger.info(f"✅ 已送出 EUR 平帳單: SELL {rebalance_eur_qty} EURUSD (OrderID: {trade.order.orderId})")
+                else:
+                    action_info["status"] = "Dry-run Preview"
+                results["actions"].append(action_info)
+
+            # 2. 處理 JPY 敞口 (門檻 ±10,000 JPY)
+            if abs(jpy_cash) > 10000:
+                c_usdjpy = Forex("USDJPY")
+                self.ib.qualifyContracts(c_usdjpy)
+                t_jpy = self.ib.reqMktData(c_usdjpy)
+                self.ib.sleep(0.5)
+                rate = None
+                for p in [t_jpy.marketPrice(), t_jpy.close, t_jpy.last, t_jpy.bid, t_jpy.ask]:
+                    if p is not None and not math.isnan(p) and p > 0:
+                        rate = float(p)
+                        break
+                if not rate:
+                    rate = 159.50  # 安全估計基準
+
+                if jpy_cash > 10000:
+                    # 買入 USD 換回美元 (賣 JPY)
+                    usd_to_buy = int(jpy_cash / rate)
+                    action_info = {
+                        "currency": "JPY",
+                        "current_balance": jpy_cash,
+                        "est_rate": rate,
+                        "target_action": "BUY",
+                        "contract": "USDJPY",
+                        "quantity": usd_to_buy,
+                        "description": f"以匯率 ~{rate:.3f} 買入 {usd_to_buy:,} USD.JPY (賣出約 {usd_to_buy * rate:,.0f} JPY 換回美元)"
+                    }
+                    if not dry_run:
+                        order = MarketOrder("BUY", usd_to_buy)
+                        trade = self.ib.placeOrder(c_usdjpy, order)
+                        action_info["order_id"] = trade.order.orderId
+                        action_info["status"] = "Order Placed"
+                        insert_trade_log(
+                            symbol="USDJPY",
+                            action=f"外匯平帳買進 {usd_to_buy} USDJPY (賣出日圓換回美元)",
+                            pnl=0.0,
+                            strategy_type="外匯現鈔平帳再平衡",
+                            reason=f"結清日圓多頭敞口 (+{jpy_cash:,.0f} JPY)",
+                            audit_status="已送出",
+                            order_id=trade.order.orderId,
+                            quantity=usd_to_buy
+                        )
+                        logger.info(f"✅ 已送出 JPY 平帳單: BUY {usd_to_buy} USDJPY (OrderID: {trade.order.orderId})")
+                    else:
+                        action_info["status"] = "Dry-run Preview"
+                    results["actions"].append(action_info)
+                elif jpy_cash < -10000:
+                    # 賣出 USD 買回 JPY 償還負債
+                    usd_to_sell = int(abs(jpy_cash) / rate)
+                    action_info = {
+                        "currency": "JPY",
+                        "current_balance": jpy_cash,
+                        "est_rate": rate,
+                        "target_action": "SELL",
+                        "contract": "USDJPY",
+                        "quantity": usd_to_sell,
+                        "description": f"以匯率 ~{rate:.3f} 賣出 {usd_to_sell:,} USD.JPY (買入約 {usd_to_sell * rate:,.0f} JPY 償還借貸負債)"
+                    }
+                    if not dry_run:
+                        order = MarketOrder("SELL", usd_to_sell)
+                        trade = self.ib.placeOrder(c_usdjpy, order)
+                        action_info["order_id"] = trade.order.orderId
+                        action_info["status"] = "Order Placed"
+                        insert_trade_log(
+                            symbol="USDJPY",
+                            action=f"外匯平帳賣出 {usd_to_sell} USDJPY (償還日圓借貸負債)",
+                            pnl=0.0,
+                            strategy_type="外匯現鈔平帳再平衡",
+                            reason=f"消除負日圓現金借貸 ({jpy_cash:,.0f} JPY)",
+                            audit_status="已送出",
+                            order_id=trade.order.orderId,
+                            quantity=usd_to_sell
+                        )
+                        logger.info(f"✅ 已送出 JPY 平帳單: SELL {usd_to_sell} USDJPY (OrderID: {trade.order.orderId})")
+                    else:
+                        action_info["status"] = "Dry-run Preview"
+                    results["actions"].append(action_info)
+
+            results["success"] = True
+            return results
+        except Exception as e:
+            logger.error(f"外匯現鈔平帳處理失敗: {e}", exc_info=True)
+            return {"success": False, "error": str(e)}
 
 
 # 單例快取實例

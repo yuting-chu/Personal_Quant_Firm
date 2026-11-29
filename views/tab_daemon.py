@@ -41,10 +41,10 @@ ASSET_METADATA = [
     {"sym": "/MNQ", "name": "微型那斯達克 100 期貨", "asset_class": "科技成長進攻 (High Beta)", "yf": "NQ=F"},
     {"sym": "/M2K", "name": "微型羅素 2000 期貨", "asset_class": "小型股規模因子 (SMB)", "yf": "RTY=F"},
     {"sym": "/MBT", "name": "微型比特幣期貨", "asset_class": "全球 M2 流動性衛星", "yf": "BTC-USD"},
-    {"sym": "USDJPY", "name": "美元/日圓 外匯現貨", "asset_class": "全球利差交易 (Carry)", "yf": "USDJPY=X"},
+    {"sym": "/M6J", "name": "微型日圓期貨 (CME)", "asset_class": "全球利差交易與日圓流動性", "yf": "6J=F"},
     {"sym": "/MGC", "name": "微型黃金期貨 (COMEX)", "asset_class": "實質利率與抗通膨避險", "yf": "GC=F"},
     {"sym": "TLT", "name": "美國 20+ 年期公債 ETF", "asset_class": "存續期間與通縮衰退避險", "yf": "TLT"},
-    {"sym": "EURUSD", "name": "歐元/美元 外匯現貨", "asset_class": "跨大西洋央行政策差", "yf": "EURUSD=X"},
+    {"sym": "/M6E", "name": "微型歐元期貨 (CME)", "asset_class": "跨大西洋央行政策差 (EUR/USD)", "yf": "6E=F"},
     {"sym": "/MCL", "name": "微型輕原油期貨 (NYMEX)", "asset_class": "大宗商品與供給側避險", "yf": "CL=F"}
 ]
 
@@ -273,9 +273,9 @@ def render(api_key: str = ""):
         SESSION_SPECS = {
             "/MES": {"allowed": ["US_RTH"], "quotas": {"US_RTH": 3}},
             "/MNQ": {"allowed": ["US_RTH"], "quotas": {"US_RTH": 3}},
-            "USDJPY": {"allowed": ["LONDON", "US_RTH"], "quotas": {"LONDON": 2, "US_RTH": 3}},
+            "/M6J": {"allowed": ["LONDON", "US_RTH"], "quotas": {"LONDON": 2, "US_RTH": 3}},
             "/MGC": {"allowed": ["LONDON", "US_RTH"], "quotas": {"LONDON": 2, "US_RTH": 3}},
-            "EURUSD": {"allowed": ["LONDON", "US_RTH"], "quotas": {"LONDON": 2, "US_RTH": 3}},
+            "/M6E": {"allowed": ["LONDON", "US_RTH"], "quotas": {"LONDON": 2, "US_RTH": 3}},
             "/MCL": {"allowed": ["LONDON", "US_RTH"], "quotas": {"LONDON": 2, "US_RTH": 3}},
             "TLT": {"allowed": ["US_RTH"], "quotas": {"US_RTH": 3}},
             "/M2K": {"allowed": ["US_RTH"], "quotas": {"US_RTH": 3}},
@@ -470,7 +470,7 @@ def render(api_key: str = ""):
                                 🛡️ 負相關避險資產 (Negative Correlation)
                             </div>
                             <div style="font-size: 12px; color: #047857; line-height: 1.6;">
-                                <code style="background:#d1fae5; color:#065f46; padding:1px 5px; border-radius:3px; font-weight:600;">TLT</code> (公債)、<code style="background:#d1fae5; color:#065f46; padding:1px 5px; border-radius:3px; font-weight:600;">EURUSD</code> (歐元)、<code style="background:#d1fae5; color:#065f46; padding:1px 5px; border-radius:3px; font-weight:600;">/MCL</code> (原油) 與美股大盤呈顯著負相關或微弱負相關，在美股市場遭受流動性拋售時提供非對稱保護。
+                                <code style="background:#d1fae5; color:#065f46; padding:1px 5px; border-radius:3px; font-weight:600;">TLT</code> (公債)、<code style="background:#d1fae5; color:#065f46; padding:1px 5px; border-radius:3px; font-weight:600;">/M6E</code> (微型歐元)、<code style="background:#d1fae5; color:#065f46; padding:1px 5px; border-radius:3px; font-weight:600;">/MCL</code> (原油) 與美股大盤呈顯著負相關或微弱負相關，在美股市場遭受流動性拋售時提供非對稱保護。
                             </div>
                         </div>
 

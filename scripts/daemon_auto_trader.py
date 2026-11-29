@@ -24,15 +24,20 @@ import json
 import signal
 import argparse
 import logging
+from logging.handlers import RotatingFileHandler
 import math
 from datetime import datetime, timedelta
 from typing import Dict, Any, List, Optional
+from dotenv import load_dotenv
 
 # 確保路徑正確定向至專案根目錄
 CURRENT_DIR = os.path.dirname(os.path.abspath(__file__))
 PROJECT_ROOT = os.path.abspath(os.path.join(CURRENT_DIR, ".."))
 if PROJECT_ROOT not in sys.path:
     sys.path.insert(0, PROJECT_ROOT)
+
+# 注入環境變數 (確保 GEMINI_API_KEY 與外電/郵件憑證生效)
+load_dotenv(os.path.join(PROJECT_ROOT, ".env"))
 
 if sys.stdout.encoding.lower() != "utf-8":
     try:
@@ -47,17 +52,73 @@ from ib_insync import MarketOrder
 from modules.sentiment_engine import get_market_sentiment
 from modules.industry_engine import update_and_generate_industry_report
 
-# 設定日誌記錄
+# 設定滾動日誌記錄 (單檔上限 20MB，保留 5 份備份，過濾常態 Warning 2190)
 LOG_FILE = os.path.join(PROJECT_ROOT, "daemon_trader.log")
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
-    handlers=[
-        logging.FileHandler(LOG_FILE, encoding="utf-8"),
-        logging.StreamHandler(sys.stdout)
-    ]
-)
+
+
+class RoutineWarningFilter(logging.Filter):
+    """過濾常見常態性 ContFuture 提示 (如 Warning 2190)"""
+    def filter(self, record):
+        msg = record.getMessage()
+        if "Warning 2190" in msg or "simulated environment" in msg.lower():
+            return False
+        return True
+
+
+class SafeRotatingFileHandler(RotatingFileHandler):
+    """
+    Windows 防禦型滾動日誌處理器：
+    1. 優先嘗試標準 os.rename 輪替。
+    2. 若遭遇 Windows WinError 32 (多進程鎖定無法 rename)，採用 copytruncate 機制：
+       將尾部日誌複製備份並原子截斷 (truncate)，保證日誌檔大小絕不無限制膨脹。
+    """
+    def doRollover(self):
+        try:
+            super().doRollover()
+        except (PermissionError, OSError):
+            try:
+                if self.stream:
+                    self.stream.close()
+                    self.stream = None
+                dfn = self.rotation_filename(self.baseFilename + ".1")
+                if os.path.exists(self.baseFilename):
+                    import shutil
+                    shutil.copyfile(self.baseFilename, dfn)
+                    with open(self.baseFilename, "w", encoding=self.encoding or "utf-8") as f:
+                        f.truncate(0)
+                if not self.delay:
+                    self.stream = self._open()
+            except Exception:
+                pass
+
+
 logger = logging.getLogger("AutoTraderDaemon")
+_logging_setup_done = False
+
+
+def setup_daemon_logging():
+    """僅在守護進程本體啟動時掛載滾動日誌處理器，避免外部模組 import 時鎖定日誌檔案"""
+    global _logging_setup_done
+    if _logging_setup_done:
+        return
+
+    rotating_handler = SafeRotatingFileHandler(
+        LOG_FILE,
+        maxBytes=20 * 1024 * 1024,  # 20 MB
+        backupCount=5,
+        encoding="utf-8"
+    )
+    rotating_handler.addFilter(RoutineWarningFilter())
+
+    stream_handler = logging.StreamHandler(sys.stdout)
+    stream_handler.addFilter(RoutineWarningFilter())
+
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+        handlers=[rotating_handler, stream_handler]
+    )
+    _logging_setup_done = True
 
 STATUS_FILE = os.path.join(PROJECT_ROOT, "daemon_status.json")
 
@@ -73,8 +134,10 @@ MCL_DRIFT_THRESHOLD = 0.50       # /MCL 價格偏離 0.50 點 ($0.50 / 桶)
 TLT_DRIFT_THRESHOLD = 0.60       # TLT 價格偏離 0.60 點
 M2K_DRIFT_THRESHOLD = 5.0        # /M2K 價格偏離 5.0 點
 MBT_DRIFT_THRESHOLD = 400.0      # /MBT 價格偏離 400 點
-FX_DRIFT_THRESHOLD = 0.20        # USD/JPY 價格偏離 20 pips (0.20 日圓)
-EUR_DRIFT_THRESHOLD = 0.0020     # EUR/USD 價格偏離 20 pips (0.0020)
+M6E_DRIFT_THRESHOLD = 0.0020     # /M6E 微型歐元期貨價格偏離 20 pips (0.0020)
+M6J_DRIFT_THRESHOLD = 0.000040   # /M6J 微型日圓期貨價格偏離 40 ticks (0.000040)
+FX_DRIFT_THRESHOLD = 0.20        # 現鈔 USD/JPY 價格偏離 20 pips (0.20 日圓)
+EUR_DRIFT_THRESHOLD = 0.0020     # 現鈔 EUR/USD 價格偏離 20 pips (0.0020)
 ADX_MIN_THRESHOLD = 20.0         # 15M ADX 趨勢體制濾網 (低於 20 判定為中性震盪，禁止動量突破)
 CLIENT_ID = 401                  # 專用 Daemon Client ID
 
@@ -100,11 +163,11 @@ ASSET_CONFIG = {
         "allowed_sessions": ["US_RTH"],
         "session_quotas": {"US_RTH": 3}
     },
-    "USDJPY": {
-        "yf": "USDJPY=X", "dec": 3, "sec": "CASH", "qty": 10000, "is_index": False,
-        "k1": 0.6, "k2": 1.8, "k3": 2.5, "min_sl": 0.15, "default_price": 159.50,
-        "name": "美元日圓", "tick": 0.001, "multiplier": 1.0,
-        "q_min": 10000, "q_max": 50000, "lot_step": 10000,
+    "/M6J": {
+        "yf": "6J=F", "dec": 7, "sec": "FUT", "qty": 1, "is_index": False,
+        "k1": 0.6, "k2": 1.8, "k3": 2.5, "min_sl": 0.000030, "default_price": 0.006275,
+        "name": "微型日圓期貨", "tick": 0.0000005, "multiplier": 1250000.0,
+        "q_min": 1, "q_max": 5, "lot_step": 1,
         "allowed_sessions": ["LONDON", "US_RTH"],
         "session_quotas": {"LONDON": 2, "US_RTH": 3}
     },
@@ -116,11 +179,11 @@ ASSET_CONFIG = {
         "allowed_sessions": ["LONDON", "US_RTH"],
         "session_quotas": {"LONDON": 2, "US_RTH": 3}
     },
-    "EURUSD": {
-        "yf": "EURUSD=X", "dec": 5, "sec": "CASH", "qty": 20000, "is_index": False,
-        "k1": 0.6, "k2": 2.0, "k3": 3.0, "min_sl": 0.0015, "default_price": 1.1050,
-        "name": "歐美外匯", "tick": 0.00005, "multiplier": 1.0,
-        "q_min": 20000, "q_max": 80000, "lot_step": 10000,
+    "/M6E": {
+        "yf": "6E=F", "dec": 4, "sec": "FUT", "qty": 1, "is_index": False,
+        "k1": 0.6, "k2": 2.0, "k3": 3.0, "min_sl": 0.0015, "default_price": 1.0950,
+        "name": "微型歐元期貨", "tick": 0.0001, "multiplier": 12500.0,
+        "q_min": 1, "q_max": 5, "lot_step": 1,
         "allowed_sessions": ["LONDON", "US_RTH"],
         "session_quotas": {"LONDON": 2, "US_RTH": 3}
     },
@@ -272,25 +335,35 @@ def fetch_multi_asset_regimes_and_atr() -> Dict[str, Dict[str, Any]]:
 
 def get_current_trading_session(dt: Optional[datetime] = None) -> tuple[str, str, str]:
     """
-    依據台北時間 (UTC+8) 判斷當前全球交易時段與唯一識別碼 (結合方案 2 & 方案 3)
+    依據台北時間 (UTC+8) 判斷當前全球交易時段與唯一識別碼 (結合星期判定與週末休市濾網)
     
     時段劃分:
-    1. ASIA (亞盤時段): 07:00 ~ 15:00 TST (主要由東京/香港主導，美股期貨流動性低)
-    2. LONDON (歐盤時段): 15:00 ~ 21:30 TST (倫敦開盤，外匯與貴金屬原油主戰場)
-    3. US_RTH (美盤熱門時段): 21:30 ~ 05:00 TST (紐約盤前與美股正規交易 RTH，全球量能中樞)
-    4. LULL (結算維護時段): 05:00 ~ 07:00 TST (CME 與全球交易所盤後結算)
+    0. WEEKEND_CLOSED (週末休市時段): 週六 05:00 至 週一 07:00 (CME 與全球交易所休市維護)
+    1. ASIA (亞盤時段): 平日 07:00 ~ 15:00 TST (主要由東京/香港主導，美股期貨流動性低)
+    2. LONDON (歐盤時段): 平日 15:00 ~ 21:30 TST (倫敦開盤，外匯與貴金屬原油主戰場)
+    3. US_RTH (美盤熱門時段): 平日 21:30 ~ 05:00 TST (紐約盤前與美股正規交易 RTH，全球量能中樞)
+    4. LULL (結算維護時段): 平日 05:00 ~ 07:00 TST (CME 與全球交易所盤後結算)
     
     Returns:
         (session_code, session_name, session_id)
-        - session_code: "ASIA" | "LONDON" | "US_RTH" | "LULL"
+        - session_code: "WEEKEND_CLOSED" | "ASIA" | "LONDON" | "US_RTH" | "LULL"
         - session_name: 中文名稱
         - session_id: 唯一識別碼 (用於時段配額自動歸零重置)
     """
     if dt is None:
         dt = datetime.now()
     
+    weekday = dt.weekday()  # 0: Monday, ..., 5: Saturday, 6: Sunday
     total_min = dt.hour * 60 + dt.minute
-    
+
+    # 週末休市濾網：週六 05:00 起、週日全天、週一 07:00 前
+    if weekday == 5 and total_min >= 300:
+        return "WEEKEND_CLOSED", "週末休市時段 (Weekend Closed: 週六 05:00 ~ 週一 07:00)", f"{dt.strftime('%Y-%m-%d')}_WEEKEND"
+    elif weekday == 6:
+        return "WEEKEND_CLOSED", "週末休市時段 (Weekend Closed: 週六 05:00 ~ 週一 07:00)", f"{dt.strftime('%Y-%m-%d')}_WEEKEND"
+    elif weekday == 0 and total_min < 420:
+        return "WEEKEND_CLOSED", "週末休市維護 (Weekend Reopen Prep: 週一 00:00 ~ 07:00)", f"{dt.strftime('%Y-%m-%d')}_WEEKEND"
+
     if 420 <= total_min < 900:
         return "ASIA", "亞盤時段 (Asia: 07:00-15:00)", f"{dt.strftime('%Y-%m-%d')}_ASIA"
     elif 900 <= total_min < 1290:
@@ -301,6 +374,43 @@ def get_current_trading_session(dt: Optional[datetime] = None) -> tuple[str, str
         return "US_RTH", "美盤熱門時段 (US RTH: 21:30-05:00)", f"{ref_date}_US_RTH"
     else:
         return "LULL", "結算維護時段 (Lull: 05:00-07:00)", f"{dt.strftime('%Y-%m-%d')}_LULL"
+
+
+def extract_safe_market_price(ticker, ref_price: Optional[float] = None, max_deviation_pct: Optional[float] = None) -> Optional[float]:
+    """
+    防禦性報價解析器 (Bad-Tick Defensive Price Filter):
+    1. 檢驗 Bid / Ask 完整性：若 Bid <= 0 或 Ask <= 0，不採用 midpoint marketPrice()，防止 Bid=0 導致腰斬異常 (如 TLT 40.75)。
+    2. 比對參考基準價 (如持倉成本或體制均價)：偏離度若超過安全閾值，判定為髒數據捨棄。
+    3. 若首選報價異常，自動依序檢驗備援候選報價 (last, close, bid, ask)，挑選首個合規報價。
+    """
+    candidates = []
+    # 若 bid 與 ask 皆為正數且合理，才採用 marketPrice
+    bid = getattr(ticker, "bid", None)
+    ask = getattr(ticker, "ask", None)
+    if bid is not None and ask is not None and not math.isnan(bid) and not math.isnan(ask) and bid > 0 and ask > 0:
+        m_p = ticker.marketPrice()
+        if m_p is not None and not math.isnan(m_p) and m_p > 0:
+            candidates.append(float(m_p))
+
+    for p in [ticker.last, ticker.close, ticker.bid, ticker.ask]:
+        if p is not None and not math.isnan(p) and p > 0:
+            val = float(p)
+            if val not in candidates:
+                candidates.append(val)
+
+    if not candidates:
+        return None
+
+    # 依序檢驗候選報價，選取首個合乎偏離度防禦約束之價格
+    for cand_price in candidates:
+        if ref_price and ref_price > 0 and max_deviation_pct is not None and max_deviation_pct > 0:
+            dev = abs(cand_price - ref_price) / ref_price
+            if dev > max_deviation_pct:
+                logger.warning(f"⚠️ [Bad-Tick 異常報價攔截] 報價 {cand_price} 與基準價 {ref_price} 偏離達 {dev*100:.1f}% (超過安全閾值 {max_deviation_pct*100:.0f}%)，判定為異常數據予以捨棄！")
+                continue
+        return cand_price
+
+    return None
 
 
 def safe_sleep(sec: float, engine=None):
@@ -435,6 +545,8 @@ def get_last_industry_report_time() -> datetime:
 def run_daemon(interval_sec: int = 20, run_once: bool = False, port: int = 7497):
     global running, circuit_breaker_active, current_trading_date, current_session_id, current_session_name
 
+    setup_daemon_logging()
+
     logger.info("=" * 60)
     logger.info("🚀 Personal Quant Firm 全自動背景監控交易守護進程啟動")
     logger.info(f"連線配置: TWS Port {port} | Client ID {CLIENT_ID} | 輪詢週期 {interval_sec} 秒")
@@ -453,6 +565,7 @@ def run_daemon(interval_sec: int = 20, run_once: bool = False, port: int = 7497)
 
     engine = get_ibkr_engine(port=port, client_id=CLIENT_ID)
     iterations = 0
+    daemon_boot_time = get_taipei_timestamp()
     last_sentiment_time = datetime.min
     last_industry_time = get_last_industry_report_time()
     last_adx_time = datetime.min
@@ -473,6 +586,13 @@ def run_daemon(interval_sec: int = 20, run_once: bool = False, port: int = 7497)
             account_summary = engine.get_account_summary() if is_connected else {}
             net_liq = account_summary.get("net_liquidation", 1000000.0)
             account_id = account_summary.get("account_id", "未連線")
+
+            # 同步當日 IBKR 歷史成交回報至 SQLite trade_logs
+            if is_connected and iterations == 1:
+                try:
+                    engine.sync_today_executions()
+                except Exception as sync_e:
+                    logger.debug(f"初始成交同步: {sync_e}")
 
             if is_connected and not engine._news_sub_contract:
                 try:
@@ -536,17 +656,33 @@ def run_daemon(interval_sec: int = 20, run_once: bool = False, port: int = 7497)
                 except Exception as mail_e:
                     add_recent_log(f"⚠️ 郵報派發異常: {mail_e}")
 
-            # 4. 全域硬熔斷風控檢查
-            today_realized = get_today_realized_pnl()
+            # 3.9 跨日交易日判定與單日風控熔斷自動重置
+            cur_date_str = get_taipei_datestr()
+            if cur_date_str != current_trading_date:
+                daily_trades_counter.clear()
+                current_trading_date = cur_date_str
+                if circuit_breaker_active:
+                    circuit_breaker_active = False
+                    add_recent_log(f"🌅 【新交易日開啟 ({cur_date_str})】重置單日回撤硬熔斷狀態，恢復正常風控監控權限。")
+
+            # 4. 全域硬熔斷風控檢查 (雙重資料來源校驗：SQLite 實體成交 + IBKR 帳戶已實現損益)
+            today_realized_db = get_today_realized_pnl()
+            ibkr_realized = float(account_summary.get("realized_pnl", 0.0)) if is_connected else 0.0
+            # 取保守值（兩者中虧損較大者），防止任何一方數據延遲漏報
+            today_realized = min(today_realized_db, ibkr_realized) if (today_realized_db < 0 or ibkr_realized < 0) else today_realized_db
             daily_loss_limit = -(net_liq * MAX_DAILY_LOSS_PCT)
+
             if today_realized < daily_loss_limit:
                 circuit_breaker_active = True
-                add_recent_log(f"🚨 【重大風控警告】今日已實現虧損 ${today_realized:,.2f} 突破熔斷上限 (${daily_loss_limit:,.2f})！")
+                add_recent_log(f"🚨 【重大風控警告】今日已實現虧損 ${today_realized:,.2f} (DB: ${today_realized_db:,.2f}, IBKR: ${ibkr_realized:,.2f}) 突破熔斷上限 (${daily_loss_limit:,.2f})！")
                 add_recent_log("🛑 啟動單日硬熔斷：鎖死新開倉權限並撤銷所有現存委託！")
                 if is_connected:
                     engine.ib.reqAllOpenOrders()
                     for t in engine.ib.openTrades():
                         engine.ib.cancelOrder(t.order)
+
+            # 檢查當前時段代碼
+            sess_code_check, _, _ = get_current_trading_session(now)
 
             # 5. 檢查現有委託與持倉 (防止重複下單，並識別母單)
             active_symbols = set()
@@ -564,6 +700,13 @@ def run_daemon(interval_sec: int = 20, run_once: bool = False, port: int = 7497)
                     elif ot.contract.secType == "CASH":
                         sym_clean = f"{sym_clean}{ot.contract.currency}"
                     active_symbols.add(sym_clean)
+                    active_symbols.add(sym_clean.replace("/", ""))
+                    if "MJY" in sym_clean:
+                        active_symbols.add("/M6J")
+                        active_symbols.add("M6J")
+                    elif "M6J" in sym_clean:
+                        active_symbols.add("/MJY")
+                        active_symbols.add("MJY")
 
                     # 登記有效中的母單 (Parent Limit Order)
                     if ot.order.parentId == 0 and ot.orderStatus.status in ["Submitted", "PreSubmitted"]:
@@ -572,8 +715,8 @@ def run_daemon(interval_sec: int = 20, run_once: bool = False, port: int = 7497)
                             # 優先取既有 last_order_times 或初次登記時間
                             order_submission_times[ot.order.orderId] = last_order_times.get(sym_clean, now - timedelta(minutes=25))
 
-            # 5.5 陳舊訂單【時間(20分) + 空間偏離】雙重檢測與動態刷新 (Stale Order Dynamic Refresh)
-            if is_connected and not circuit_breaker_active and parent_orders:
+            # 5.5 陳舊訂單【時間(20分) + 空間偏離】雙重檢測與動態刷新 (Stale Order Dynamic Refresh, 週末休市時段暫停)
+            if is_connected and not circuit_breaker_active and sess_code_check != "WEEKEND_CLOSED" and parent_orders:
                 engine.ib.reqMarketDataType(3)
                 for sym, ot in list(parent_orders.items()):
                     oid = ot.order.orderId
@@ -582,15 +725,12 @@ def run_daemon(interval_sec: int = 20, run_once: bool = False, port: int = 7497)
 
                     # 條件一：掛單時間 >= 20 分鐘
                     if elapsed_min >= (STALE_TIMEOUT_SECONDS / 60.0):
-                        # 抓取該標的最新市場價格
+                        # 抓取該標的最新市場價格 (防禦性過濾 Bad-Tick)
                         c = ot.contract
                         ticker = engine.ib.reqMktData(c)
                         safe_sleep(0.8, engine)
-                        curr_mkt = None
-                        for p in [ticker.marketPrice(), ticker.last, ticker.close, ticker.bid, ticker.ask]:
-                            if p is not None and not math.isnan(p) and p > 0:
-                                curr_mkt = float(p)
-                                break
+                        lmt_ref = float(ot.order.lmtPrice) if ot.order.lmtPrice else None
+                        curr_mkt = extract_safe_market_price(ticker, ref_price=lmt_ref, max_deviation_pct=0.20)
 
                         if curr_mkt and ot.order.lmtPrice:
                             lmt_price = float(ot.order.lmtPrice)
@@ -603,12 +743,14 @@ def run_daemon(interval_sec: int = 20, run_once: bool = False, port: int = 7497)
                                 (TLT_DRIFT_THRESHOLD if "TLT" in sym else
                                 (M2K_DRIFT_THRESHOLD if "M2K" in sym else
                                 (MBT_DRIFT_THRESHOLD if "MBT" in sym else
-                                (EUR_DRIFT_THRESHOLD if "EUR" in sym else FX_DRIFT_THRESHOLD)))))))
+                                (M6E_DRIFT_THRESHOLD if ("M6E" in sym or "6E" in sym) else
+                                (M6J_DRIFT_THRESHOLD if ("M6J" in sym or "MJY" in sym or "6J" in sym) else
+                                (EUR_DRIFT_THRESHOLD if "EUR" in sym else FX_DRIFT_THRESHOLD)))))))))
                             )
 
                             # 條件二：現價偏離已拉開超過安全閾值 (市場重心已跑遠)
                             if distance >= drift_limit:
-                                add_recent_log(f"🔄 【陳舊單動態刷新】{sym} 掛單已排隊 {elapsed_min:.1f} 分鐘且現價偏離 {distance:.2f} 點 (閾值 {drift_limit})！")
+                                add_recent_log(f"🔄 【陳舊單動態刷新】{sym} 掛單已排隊 {elapsed_min:.1f} 分鐘且現價偏離 {distance:.4f} (閾值 {drift_limit})！")
                                 add_recent_log(f"🛑 撤銷舊掛單 (Order ID {oid} @ {lmt_price})，依最新現價 {curr_mkt} 重新計算佈局...")
                                 engine.ib.cancelOrder(ot.order)
                                 safe_sleep(1.0, engine)
@@ -620,9 +762,9 @@ def run_daemon(interval_sec: int = 20, run_once: bool = False, port: int = 7497)
                                 if oid in order_submission_times:
                                     del order_submission_times[oid]
 
-            # 5.6 自適應保本追蹤止損 (Adaptive Breakeven Trailing Stop)
+            # 5.6 自適應保本追蹤止損 (Adaptive Breakeven Trailing Stop, 週末休市時段暫停)
             # 當持倉浮盈達到目標 50% 時，自動將未成交之 Stop Loss 單平移至進場保本價 (+1.0 點 / +0.05 點)
-            if is_connected and not circuit_breaker_active:
+            if is_connected and not circuit_breaker_active and sess_code_check != "WEEKEND_CLOSED":
                 try:
                     positions = engine.ib.positions()
                     stop_orders_by_sym = {}
@@ -634,6 +776,12 @@ def run_daemon(interval_sec: int = 20, run_once: bool = False, port: int = 7497)
                             elif ot.contract.secType == "CASH":
                                 s_clean = f"{s_clean}{ot.contract.currency}"
                             stop_orders_by_sym.setdefault(s_clean, []).append(ot)
+                            if "MJY" in s_clean:
+                                stop_orders_by_sym.setdefault("/M6J", []).append(ot)
+                                stop_orders_by_sym.setdefault("M6J", []).append(ot)
+                            elif "M6J" in s_clean:
+                                stop_orders_by_sym.setdefault("/MJY", []).append(ot)
+                                stop_orders_by_sym.setdefault("MJY", []).append(ot)
 
                     for pos in positions:
                         if pos.position == 0:
@@ -644,21 +792,25 @@ def run_daemon(interval_sec: int = 20, run_once: bool = False, port: int = 7497)
                         elif pos.contract.secType == "CASH":
                             pos_sym = f"{pos_sym}{pos.contract.currency}"
 
-                        matching_stops = stop_orders_by_sym.get(pos_sym, [])
+                        clean_sym = pos_sym if pos_sym.startswith("/") else f"/{pos_sym}"
+                        matching_stops = stop_orders_by_sym.get(pos_sym, []) or stop_orders_by_sym.get(clean_sym, [])
                         if not matching_stops:
                             continue
 
+                        # 期貨 avgCost 包含合約乘數 (avgCost = price * multiplier + comm)，需除以乘數換算實體單價
+                        cfg_match = ASSET_CONFIG.get(clean_sym) or ASSET_CONFIG.get(pos_sym.replace("/", "")) or ASSET_CONFIG.get("/M6J" if any(k in pos_sym for k in ["M6J", "MJY", "6J"]) else "") or {}
+                        mult = cfg_match.get("multiplier", 1.0)
+                        entry_price = float(pos.avgCost) / mult if mult > 0 else float(pos.avgCost)
+
                         ticker = engine.ib.reqMktData(pos.contract)
                         safe_sleep(0.5, engine)
-                        curr_mkt = None
-                        for p in [ticker.marketPrice(), ticker.last, ticker.close, ticker.bid, ticker.ask]:
-                            if p is not None and not math.isnan(p) and p > 0:
-                                curr_mkt = float(p)
-                                break
+
+                        # 防禦性價格過濾：外匯/債券偏離 > 2~3% 或股票 > 15% 視為 Bad-Tick (徹底防止 TLT 40.75 類似異常)
+                        max_dev = 0.02 if any(k in pos_sym for k in ["EUR", "M6E", "JPY", "M6J", "MJY"]) else (0.03 if "TLT" in pos_sym else 0.15)
+                        curr_mkt = extract_safe_market_price(ticker, ref_price=entry_price, max_deviation_pct=max_dev)
                         if not curr_mkt:
                             continue
 
-                        entry_price = float(pos.avgCost)
                         # 各標的 50% 目標閾值與保本保護緩衝
                         if "MES" in pos_sym:
                             target_50pct, be_buffer, dec = 11.25, 1.0, 2
@@ -674,6 +826,10 @@ def run_daemon(interval_sec: int = 20, run_once: bool = False, port: int = 7497)
                             target_50pct, be_buffer, dec = 7.50, 0.50, 2
                         elif "MBT" in pos_sym:
                             target_50pct, be_buffer, dec = 750.0, 50.0, 1
+                        elif any(k in pos_sym for k in ["M6J", "MJY", "6J"]):
+                            target_50pct, be_buffer, dec = 0.000050, 0.000010, 7
+                        elif any(k in pos_sym for k in ["M6E", "6E"]):
+                            target_50pct, be_buffer, dec = 0.0025, 0.0005, 4
                         elif "JPY" in pos_sym:
                             target_50pct, be_buffer, dec = 0.25, 0.05, 3
                         elif "EUR" in pos_sym:
@@ -704,12 +860,6 @@ def run_daemon(interval_sec: int = 20, run_once: bool = False, port: int = 7497)
                 # 請求延遲/即時市場數據
                 engine.ib.reqMarketDataType(3)
 
-                # 重置跨日與跨時段開倉計數器
-                cur_date_str = get_taipei_datestr()
-                if cur_date_str != current_trading_date:
-                    daily_trades_counter.clear()
-                    current_trading_date = cur_date_str
-
                 sess_code, sess_name, sess_id = get_current_trading_session(now)
                 if sess_id != current_session_id:
                     session_trades_counter.clear()
@@ -718,233 +868,242 @@ def run_daemon(interval_sec: int = 20, run_once: bool = False, port: int = 7497)
                     current_session_name = sess_name
                     add_recent_log(f"🔄 【時段切換】進入【{sess_name}】(Session ID: {sess_id})！重置時段交易配額，解除鎖定！")
 
-                # 定期更新 /MNQ 15M ADX 體制指標 (每 10 分鐘計算一次)
-                if (now - last_adx_time).total_seconds() > 600:
+                # 週末休市時段保護：暫停一切新開倉與淨部位沖銷，杜絕無效重試死循環
+                if sess_code == "WEEKEND_CLOSED":
+                    if iterations % 15 == 1:
+                        add_recent_log(f"⏸️ 當前處於【{sess_name}】，全球主流交易所休市維護中，暫停一切開倉與沖銷掛單。")
+                else:
+                    # 定期更新 /MNQ 15M ADX 體制指標 (每 10 分鐘計算一次)
+                    if (now - last_adx_time).total_seconds() > 600:
+                        try:
+                            current_mnq_adx = get_mnq_15m_adx()
+                            last_adx_time = now
+                            add_recent_log(f"📐 /MNQ 15M ADX 體制更新: {current_mnq_adx:.2f} (濾網閾值 {ADX_MIN_THRESHOLD})")
+                        except Exception as e:
+                            logger.warning(f"ADX 定時更新失敗: {e}")
+
+                    quiet_period = is_session_open_quiet_period(now)
+
+                    # 抓取當前帳戶持倉字典，支援【淨部位智能沖銷 (Netting Engine)】
+                    pos_dict = {}
                     try:
-                        current_mnq_adx = get_mnq_15m_adx()
-                        last_adx_time = now
-                        add_recent_log(f"📐 /MNQ 15M ADX 體制更新: {current_mnq_adx:.2f} (濾網閾值 {ADX_MIN_THRESHOLD})")
-                    except Exception as e:
-                        logger.warning(f"ADX 定時更新失敗: {e}")
+                        current_positions = engine.ib.positions()
+                        for p in current_positions:
+                            if p.position == 0:
+                                continue
+                            p_sym = p.contract.symbol
+                            if p.contract.secType in ["CONTFUT", "FUT"]:
+                                pos_dict[f"/{p_sym}"] = float(p.position)
+                                pos_dict[p_sym] = float(p.position)
+                                if p_sym == "MJY":
+                                    pos_dict["/M6J"] = float(p.position)
+                                    pos_dict["M6J"] = float(p.position)
+                                elif p_sym == "M6J":
+                                    pos_dict["/MJY"] = float(p.position)
+                                    pos_dict["MJY"] = float(p.position)
+                            elif p.contract.secType == "CASH":
+                                pos_dict[f"{p_sym}{p.contract.currency}"] = float(p.position)
+                                pos_dict[p_sym] = float(p.position)
+                            else:
+                                pos_dict[p_sym] = float(p.position)
+                    except Exception as pos_e:
+                        logger.warning(f"持倉字典抓取異常: {pos_e}")
 
-                quiet_period = is_session_open_quiet_period(now)
+                    # 6. 多資產動態 ATR 訂價與多空體制狀態機執行迴圈
+                    for sym, cfg in ASSET_CONFIG.items():
+                        sym_clean = sym.replace("/", "").strip()
 
-                # 抓取當前帳戶持倉字典，支援【淨部位智能沖銷 (Netting Engine)】
-                pos_dict = {}
-                try:
-                    current_positions = engine.ib.positions()
-                    for p in current_positions:
-                        if p.position == 0:
+                        # 方案 3：活躍時段過濾器 (Active Hours Filter)
+                        allowed_sessions = cfg.get("allowed_sessions", ["US_RTH"])
+                        if sess_code not in allowed_sessions:
+                            add_recent_log(f"⏸️ {sym} 非當前【{sess_name}】活躍標的 (策略僅限定在 {allowed_sessions} 開倉)，進入觀望。")
                             continue
-                        p_sym = p.contract.symbol
-                        if p.contract.secType in ["CONTFUT", "FUT"]:
-                            pos_dict[f"/{p_sym}"] = float(p.position)
-                            pos_dict[p_sym] = float(p.position)
-                        elif p.contract.secType == "CASH":
-                            pos_dict[f"{p_sym}{p.contract.currency}"] = float(p.position)
-                            pos_dict[p_sym] = float(p.position)
-                        else:
-                            pos_dict[p_sym] = float(p.position)
-                except Exception as pos_e:
-                    logger.warning(f"持倉字典抓取異常: {pos_e}")
 
-                # 6. 多資產動態 ATR 訂價與多空體制狀態機執行迴圈
-                for sym, cfg in ASSET_CONFIG.items():
-                    sym_clean = sym.replace("/", "").strip()
+                        # 美股指數期貨開盤前 10 分鐘靜默期保護 (22:30 ~ 22:40)
+                        if cfg.get("is_index") and quiet_period:
+                            add_recent_log(f"⏳ 美股開盤前 10 分鐘靜默期 (22:30-22:40)，暫停 {sym} 開倉以規避流動性衝擊與滑價。")
+                            continue
 
-                    # 方案 3：活躍時段過濾器 (Active Hours Filter)
-                    allowed_sessions = cfg.get("allowed_sessions", ["US_RTH"])
-                    if sess_code not in allowed_sessions:
-                        add_recent_log(f"⏸️ {sym} 非當前【{sess_name}】活躍標的 (策略僅限定在 {allowed_sessions} 開倉)，進入觀望。")
-                        continue
+                        # /MNQ 專屬 15M ADX 體制濾網 (低於閾值判定為震盪，禁止動量追單)
+                        if sym == "/MNQ" and current_mnq_adx < ADX_MIN_THRESHOLD:
+                            add_recent_log(f"⚠️ /MNQ 15M ADX ({current_mnq_adx:.1f}) < {ADX_MIN_THRESHOLD}，市場處於無趨勢中性震盪，暫停動量突破開倉！")
+                            continue
 
-                    # 美股指數期貨開盤前 10 分鐘靜默期保護 (22:30 ~ 22:40)
-                    if cfg.get("is_index") and quiet_period:
-                        add_recent_log(f"⏳ 美股開盤前 10 分鐘靜默期 (22:30-22:40)，暫停 {sym} 開倉以規避流動性衝擊與滑價。")
-                        continue
+                        # 方案 2：分時段配額上限檢查 (Session-Aware Quota)
+                        session_quota = cfg.get("session_quotas", {}).get(sess_code, 3)
+                        if session_trades_counter.get(sym, 0) >= session_quota:
+                            add_recent_log(f"⏸️ {sym} 已達當前時段【{sess_name}】開倉上限 ({session_quota} 次)，啟動時段頻率節流。")
+                            continue
 
-                    # /MNQ 專屬 15M ADX 體制濾網 (低於閾值判定為震盪，禁止動量追單)
-                    if sym == "/MNQ" and current_mnq_adx < ADX_MIN_THRESHOLD:
-                        add_recent_log(f"⚠️ /MNQ 15M ADX ({current_mnq_adx:.1f}) < {ADX_MIN_THRESHOLD}，市場處於無趨勢中性震盪，暫停動量突破開倉！")
-                        continue
+                        # 冷卻時間檢查
+                        time_since_last = (now - last_order_times.get(sym, datetime.min)).total_seconds()
+                        if time_since_last <= COOLDOWN_SECONDS:
+                            continue
 
-                    # 方案 2：分時段配額上限檢查 (Session-Aware Quota)
-                    session_quota = cfg.get("session_quotas", {}).get(sess_code, 3)
-                    if session_trades_counter.get(sym, 0) >= session_quota:
-                        add_recent_log(f"⏸️ {sym} 已達當前時段【{sess_name}】開倉上限 ({session_quota} 次)，啟動時段頻率節流。")
-                        continue
+                        # 體制判斷 (Regime & Sentiment State Machine)
+                        regime_info = cached_regimes.get(sym, {})
+                        asset_regime = regime_info.get("regime", "NEUTRAL")
+                        atr_val = regime_info.get("atr", 1.0)
+                        sentiment_score = current_sentiment.get("sentiment_score", 0.0)
 
-                    # 冷卻時間檢查
-                    time_since_last = (now - last_order_times.get(sym, datetime.min)).total_seconds()
-                    if time_since_last <= COOLDOWN_SECONDS:
-                        continue
-
-                    # 體制判斷 (Regime & Sentiment State Machine)
-                    regime_info = cached_regimes.get(sym, {})
-                    asset_regime = regime_info.get("regime", "NEUTRAL")
-                    atr_val = regime_info.get("atr", 1.0)
-                    sentiment_score = current_sentiment.get("sentiment_score", 0.0)
-
-                    # 多空狀態機決定交易方向
-                    action = None
-                    if asset_regime == "BULL":
-                        action = "BUY"
-                    elif asset_regime == "BEAR":
-                        action = "SELL"
-                    else:  # NEUTRAL
-                        if sentiment_score >= 0.20:
+                        # 多空狀態機決定交易方向
+                        action = None
+                        if asset_regime == "BULL":
                             action = "BUY"
-                        elif sentiment_score <= -0.20:
+                        elif asset_regime == "BEAR":
                             action = "SELL"
+                        else:  # NEUTRAL
+                            if sentiment_score >= 0.20:
+                                action = "BUY"
+                            elif sentiment_score <= -0.20:
+                                action = "SELL"
+                            else:
+                                # 中性震盪且無宏觀方向性，不盲目開倉
+                                continue
+
+                        # 檢查當前實盤持倉，執行【淨部位智能沖銷機制 (Position Netting)】
+                        curr_pos = pos_dict.get(sym, 0.0) or pos_dict.get(sym_clean, 0.0)
+
+                        # Case 1: 目前持有多頭庫存 (curr_pos > 0)，但體制轉為空頭 (SELL)
+                        if curr_pos > 0 and action == "SELL":
+                            add_recent_log(f"⚠️ 【淨部位智能沖銷】{sym} 體制轉為空頭 (BEAR)，但帳戶持有多頭庫存 {curr_pos} 口/股！")
+                            add_recent_log(f"🛑 立即撤銷 {sym} 現存掛單並送出市價平多單，杜絕逆勢鎖倉！")
+                            for ot in list(engine.ib.openTrades()):
+                                c_s = ot.contract.symbol
+                                if c_s == sym_clean or f"/{c_s}" == sym:
+                                    engine.ib.cancelOrder(ot.order)
+                            safe_sleep(0.5, engine)
+                            c_close = engine.make_contract(sym, cfg["sec"])
+                            close_order = MarketOrder("SELL", abs(curr_pos))
+                            engine.ib.placeOrder(c_close, close_order)
+                            add_recent_log(f"✅ {sym} 多頭部位平倉單已送出 (Order ID {close_order.orderId})，淨敞口歸零。")
+                            last_order_times[sym] = now
+                            continue
+
+                        # Case 2: 目前持有多頭庫存 (curr_pos > 0)，且體制同為多頭 (BUY)
+                        elif curr_pos > 0 and action == "BUY":
+                            # 已順勢持有，由自適應保本止損保護，不重疊加倉
+                            continue
+
+                        # Case 3: 目前持有空頭庫存 (curr_pos < 0)，但體制轉為多頭 (BUY)
+                        elif curr_pos < 0 and action == "BUY":
+                            add_recent_log(f"⚠️ 【淨部位智能沖銷】{sym} 體制轉為多頭 (BULL)，但帳戶持有空頭庫存 {abs(curr_pos)} 口/股！")
+                            add_recent_log(f"🛑 立即撤銷 {sym} 現存掛單並送出市價平空單，杜絕逆勢鎖倉！")
+                            for ot in list(engine.ib.openTrades()):
+                                c_s = ot.contract.symbol
+                                if c_s == sym_clean or f"/{c_s}" == sym:
+                                    engine.ib.cancelOrder(ot.order)
+                            safe_sleep(0.5, engine)
+                            c_close = engine.make_contract(sym, cfg["sec"])
+                            close_order = MarketOrder("BUY", abs(curr_pos))
+                            engine.ib.placeOrder(c_close, close_order)
+                            add_recent_log(f"✅ {sym} 空頭部位平倉單已送出 (Order ID {close_order.orderId})，淨敞口歸零。")
+                            last_order_times[sym] = now
+                            continue
+
+                        # Case 4: 目前持有空頭庫存 (curr_pos < 0)，且體制同為空頭 (SELL)
+                        elif curr_pos < 0 and action == "SELL":
+                            # 已順勢持有，由自適應保本止損保護，不重疊加倉
+                            continue
+
+                        # Case 5: curr_pos == 0 (無持倉淨敞口)，若已在活動委託名單中則不重複下單
+                        if sym in active_symbols or sym_clean in active_symbols:
+                            continue
+
+                        # 模型 2：美股三大指數期貨 (/MES, /MNQ, /M2K) 組合總 Beta 敞口約束
+                        if cfg.get("is_index"):
+                            total_same_dir_index_qty = 0.0
+                            for idx_sym in ["/MES", "/MNQ", "/M2K"]:
+                                pos_val = pos_dict.get(idx_sym, 0.0) or pos_dict.get(idx_sym.replace("/", ""), 0.0)
+                                if (action == "BUY" and pos_val > 0) or (action == "SELL" and pos_val < 0):
+                                    total_same_dir_index_qty += abs(pos_val)
+
+                            if total_same_dir_index_qty >= MAX_TOTAL_INDEX_CONTRACTS:
+                                add_recent_log(f"🛡️ 【組合 Beta 風控約束】美股三大指數同向持倉已達 {total_same_dir_index_qty:.0f} 口 (上限 {MAX_TOTAL_INDEX_CONTRACTS} 口)，暫停 {sym} 開立同向新單！")
+                                continue
+
+                        # 抓取 TWS 即時或延遲市場現價 (防禦性過濾 Bad-Tick)
+                        c = engine.make_contract(sym, cfg["sec"])
+                        t = engine.ib.reqMktData(c)
+                        safe_sleep(0.8, engine)
+                        ref_p = regime_info.get("price", cfg["default_price"])
+                        max_dev = 0.02 if any(k in sym for k in ["EUR", "M6E", "JPY", "M6J", "MJY"]) else (0.03 if "TLT" in sym else 0.15)
+                        curr_mkt = extract_safe_market_price(t, ref_price=ref_p, max_deviation_pct=max_dev)
+                        if not curr_mkt:
+                            curr_mkt = ref_p
+
+                        if not curr_mkt or curr_mkt <= 0:
+                            continue
+
+                        # 依 14 期 Wilder ATR 與 ADX 動態計算進場緩衝、停損與停利空間 (Improvement 2)
+                        dec = cfg["dec"]
+                        k1_base, k2, k3 = cfg["k1"], cfg["k2"], cfg["k3"]
+                        min_sl = cfg["min_sl"]
+
+                        # 模型 3：自適應 ADX 進場因子與超強單邊雙模突破 (Dual-Mode Entry)
+                        asset_adx = regime_info.get("adx", 25.0)
+                        ema_val = regime_info.get("ema50", curr_mkt)
+                        is_super_momentum = (asset_adx >= 32.0 and abs(curr_mkt - ema_val) >= 1.0 * atr_val) or (sym == "/MNQ" and current_mnq_adx >= 32.0)
+
+                        if is_super_momentum:
+                            # 超強單邊噴發/破位：啟動動態突破雙模，壓縮進場緩衝至 0.15 ATR，激進跟隨避免踏空
+                            eff_k1 = 0.15
+                            k1_tag = f"🔥 超強單邊動態突破 (ADX {asset_adx:.1f}, k1=0.15)"
+                        elif asset_adx >= 30.0:
+                            eff_k1 = max(0.20, round(k1_base * 0.50, 2))
+                            k1_tag = f"⚡ 強動量貼緊 (ADX {asset_adx:.1f} >= 30, k1={eff_k1})"
+                        elif asset_adx <= 20.0:
+                            eff_k1 = min(0.90, round(k1_base * 1.35, 2))
+                            k1_tag = f"弱震盪深幅 (ADX {asset_adx:.1f} <= 20, k1={eff_k1})"
                         else:
-                            # 中性震盪且無宏觀方向性，不盲目開倉
-                            continue
+                            eff_k1 = k1_base
+                            k1_tag = f"常態體制 (ADX {asset_adx:.1f}, k1={eff_k1})"
 
-                    # 檢查當前實盤持倉，執行【淨部位智能沖銷機制 (Position Netting)】
-                    curr_pos = pos_dict.get(sym, 0.0) or pos_dict.get(sym_clean, 0.0)
+                        buffer_dist = round(eff_k1 * atr_val, dec)
+                        sl_dist = round(max(k2 * atr_val, min_sl), dec)
+                        tp_dist = round(max(k3 * atr_val, min_sl * 1.5), dec)
 
-                    # Case 1: 目前持有多頭庫存 (curr_pos > 0)，但體制轉為空頭 (SELL)
-                    if curr_pos > 0 and action == "SELL":
-                        add_recent_log(f"⚠️ 【淨部位智能沖銷】{sym} 體制轉為空頭 (BEAR)，但帳戶持有多頭庫存 {curr_pos} 口/股！")
-                        add_recent_log(f"🛑 立即撤銷 {sym} 現存掛單並送出市價平多單，杜絕逆勢鎖倉！")
-                        for ot in list(engine.ib.openTrades()):
-                            c_s = ot.contract.symbol
-                            if c_s == sym_clean or f"/{c_s}" == sym:
-                                engine.ib.cancelOrder(ot.order)
-                        safe_sleep(0.5, engine)
-                        c_close = engine.make_contract(sym, cfg["sec"])
-                        close_order = MarketOrder("SELL", abs(curr_pos))
-                        engine.ib.placeOrder(c_close, close_order)
-                        add_recent_log(f"✅ {sym} 多頭部位平倉單已送出 (Order ID {close_order.orderId})，淨敞口歸零。")
-                        last_order_times[sym] = now
-                        continue
+                        # 模型 1：波動度平價動態定規模 (Risk Parity Volatility Sizing) 結合市場隱含風控乘數
+                        eff_risk_budget = TARGET_DOLLAR_RISK * risk_multiplier
+                        order_qty = compute_volatility_sized_quantity(sym, cfg, atr_val, eff_risk_budget)
 
-                    # Case 2: 目前持有多頭庫存 (curr_pos > 0)，且體制同為多頭 (BUY)
-                    elif curr_pos > 0 and action == "BUY":
-                        # 已順勢持有，由自適應保本止損保護，不重疊加倉
-                        continue
+                        tick_size = cfg.get("tick", 0.01)
 
-                    # Case 3: 目前持有空頭庫存 (curr_pos < 0)，但體制轉為多頭 (BUY)
-                    elif curr_pos < 0 and action == "BUY":
-                        add_recent_log(f"⚠️ 【淨部位智能沖銷】{sym} 體制轉為多頭 (BULL)，但帳戶持有空頭庫存 {abs(curr_pos)} 口/股！")
-                        add_recent_log(f"🛑 立即撤銷 {sym} 現存掛單並送出市價平空單，杜絕逆勢鎖倉！")
-                        for ot in list(engine.ib.openTrades()):
-                            c_s = ot.contract.symbol
-                            if c_s == sym_clean or f"/{c_s}" == sym:
-                                engine.ib.cancelOrder(ot.order)
-                        safe_sleep(0.5, engine)
-                        c_close = engine.make_contract(sym, cfg["sec"])
-                        close_order = MarketOrder("BUY", abs(curr_pos))
-                        engine.ib.placeOrder(c_close, close_order)
-                        add_recent_log(f"✅ {sym} 空頭部位平倉單已送出 (Order ID {close_order.orderId})，淨敞口歸零。")
-                        last_order_times[sym] = now
-                        continue
+                        def _to_tick(val: float) -> float:
+                            if tick_size <= 0:
+                                return round(val, dec)
+                            return round(round(val / tick_size) * tick_size, dec)
 
-                    # Case 4: 目前持有空頭庫存 (curr_pos < 0)，且體制同為空頭 (SELL)
-                    elif curr_pos < 0 and action == "SELL":
-                        # 已順勢持有，由自適應保本止損保護，不重疊加倉
-                        continue
+                        if action == "BUY":
+                            raw_entry = curr_mkt - buffer_dist
+                            entry_p = _to_tick(raw_entry)
+                            sl_p = _to_tick(entry_p - sl_dist)
+                            tp_p = _to_tick(entry_p + tp_dist)
+                            action_desc = "回調做多 (BULL / 50EMA+遲滯帶上方)" if asset_regime == "BULL" else "宏觀偏多做多 (NEUTRAL 震盪)"
+                        else:  # SELL
+                            raw_entry = curr_mkt + buffer_dist
+                            entry_p = _to_tick(raw_entry)
+                            sl_p = _to_tick(entry_p + sl_dist)
+                            tp_p = _to_tick(entry_p - tp_dist)
+                            action_desc = "反彈做空 (BEAR / 50EMA-遲滯帶下方)" if asset_regime == "BEAR" else "宏觀偏空做空 (NEUTRAL 震盪)"
 
-                    # Case 5: curr_pos == 0 (無持倉淨敞口)，若已在活動委託名單中則不重複下單
-                    if sym in active_symbols or sym_clean in active_symbols:
-                        continue
+                        add_recent_log(
+                            f"🎯 [{cfg['name']}] {action} 策略啟動 | 規模: {order_qty} 單位 | 體制: {asset_regime} (ATR: {atr_val}, {k1_tag}) | {action_desc} | "
+                            f"現價 {curr_mkt:.{dec}f} -> 限價 {entry_p:.{dec}f} (SL {sl_p:.{dec}f}, TP {tp_p:.{dec}f})"
+                        )
 
-                    # 模型 2：美股三大指數期貨 (/MES, /MNQ, /M2K) 組合總 Beta 敞口約束
-                    if cfg.get("is_index"):
-                        total_same_dir_index_qty = 0.0
-                        for idx_sym in ["/MES", "/MNQ", "/M2K"]:
-                            pos_val = pos_dict.get(idx_sym, 0.0) or pos_dict.get(idx_sym.replace("/", ""), 0.0)
-                            if (action == "BUY" and pos_val > 0) or (action == "SELL" and pos_val < 0):
-                                total_same_dir_index_qty += abs(pos_val)
-
-                        if total_same_dir_index_qty >= MAX_TOTAL_INDEX_CONTRACTS:
-                            add_recent_log(f"🛡️ 【組合 Beta 風控約束】美股三大指數同向持倉已達 {total_same_dir_index_qty:.0f} 口 (上限 {MAX_TOTAL_INDEX_CONTRACTS} 口)，暫停 {sym} 開立同向新單！")
-                            continue
-
-                    # 抓取 TWS 即時或延遲市場現價
-                    c = engine.make_contract(sym, cfg["sec"])
-                    t = engine.ib.reqMktData(c)
-                    safe_sleep(0.8, engine)
-                    curr_mkt = None
-                    for p in [t.marketPrice(), t.last, t.close, t.bid, t.ask]:
-                        if p is not None and not math.isnan(p) and p > 0:
-                            curr_mkt = float(p)
-                            break
-                    if not curr_mkt:
-                        curr_mkt = regime_info.get("price", cfg["default_price"])
-
-                    if not curr_mkt or curr_mkt <= 0:
-                        continue
-
-                    # 依 14 期 Wilder ATR 與 ADX 動態計算進場緩衝、停損與停利空間 (Improvement 2)
-                    dec = cfg["dec"]
-                    k1_base, k2, k3 = cfg["k1"], cfg["k2"], cfg["k3"]
-                    min_sl = cfg["min_sl"]
-
-                    # 模型 3：自適應 ADX 進場因子與超強單邊雙模突破 (Dual-Mode Entry)
-                    asset_adx = regime_info.get("adx", 25.0)
-                    ema_val = regime_info.get("ema50", curr_mkt)
-                    is_super_momentum = (asset_adx >= 32.0 and abs(curr_mkt - ema_val) >= 1.0 * atr_val) or (sym == "/MNQ" and current_mnq_adx >= 32.0)
-
-                    if is_super_momentum:
-                        # 超強單邊噴發/破位：啟動動態突破雙模，壓縮進場緩衝至 0.15 ATR，激進跟隨避免踏空
-                        eff_k1 = 0.15
-                        k1_tag = f"🔥 超強單邊動態突破 (ADX {asset_adx:.1f}, k1=0.15)"
-                    elif asset_adx >= 30.0:
-                        eff_k1 = max(0.20, round(k1_base * 0.50, 2))
-                        k1_tag = f"⚡ 強動量貼緊 (ADX {asset_adx:.1f} >= 30, k1={eff_k1})"
-                    elif asset_adx <= 20.0:
-                        eff_k1 = min(0.90, round(k1_base * 1.35, 2))
-                        k1_tag = f"弱震盪深幅 (ADX {asset_adx:.1f} <= 20, k1={eff_k1})"
-                    else:
-                        eff_k1 = k1_base
-                        k1_tag = f"常態體制 (ADX {asset_adx:.1f}, k1={eff_k1})"
-
-                    buffer_dist = round(eff_k1 * atr_val, dec)
-                    sl_dist = round(max(k2 * atr_val, min_sl), dec)
-                    tp_dist = round(max(k3 * atr_val, min_sl * 1.5), dec)
-
-                    # 模型 1：波動度平價動態定規模 (Risk Parity Volatility Sizing) 結合市場隱含風控乘數
-                    eff_risk_budget = TARGET_DOLLAR_RISK * risk_multiplier
-                    order_qty = compute_volatility_sized_quantity(sym, cfg, atr_val, eff_risk_budget)
-
-                    tick_size = cfg.get("tick", 0.01)
-
-                    def _to_tick(val: float) -> float:
-                        if tick_size <= 0:
-                            return round(val, dec)
-                        return round(round(val / tick_size) * tick_size, dec)
-
-                    if action == "BUY":
-                        raw_entry = curr_mkt - buffer_dist
-                        entry_p = _to_tick(raw_entry)
-                        sl_p = _to_tick(entry_p - sl_dist)
-                        tp_p = _to_tick(entry_p + tp_dist)
-                        action_desc = "回調做多 (BULL / 50EMA+遲滯帶上方)" if asset_regime == "BULL" else "宏觀偏多做多 (NEUTRAL 震盪)"
-                    else:  # SELL
-                        raw_entry = curr_mkt + buffer_dist
-                        entry_p = _to_tick(raw_entry)
-                        sl_p = _to_tick(entry_p + sl_dist)
-                        tp_p = _to_tick(entry_p - tp_dist)
-                        action_desc = "反彈做空 (BEAR / 50EMA-遲滯帶下方)" if asset_regime == "BEAR" else "宏觀偏空做空 (NEUTRAL 震盪)"
-
-                    add_recent_log(
-                        f"🎯 [{cfg['name']}] {action} 策略啟動 | 規模: {order_qty} 單位 | 體制: {asset_regime} (ATR: {atr_val}, {k1_tag}) | {action_desc} | "
-                        f"現價 {curr_mkt:.{dec}f} -> 限價 {entry_p:.{dec}f} (SL {sl_p:.{dec}f}, TP {tp_p:.{dec}f})"
-                    )
-
-                    res = engine.place_bracket_order(sym, action, order_qty, entry_p, sl_p, tp_p, cfg["sec"])
-                    if res.get("success"):
-                        last_order_times[sym] = now
-                        session_trades_counter[sym] = session_trades_counter.get(sym, 0) + 1
-                        daily_trades_counter[sym] = daily_trades_counter.get(sym, 0) + 1
-                        add_recent_log(f"✅ {sym} ({cfg['name']}) 括號單發送成功: {action} {order_qty} 單位 @ {entry_p:.{dec}f} (Order ID {res.get('parent_id')}, 時段第 {session_trades_counter[sym]}/{session_quota} 次, 今日累計 {daily_trades_counter[sym]} 次)")
+                        res = engine.place_bracket_order(sym, action, order_qty, entry_p, sl_p, tp_p, cfg["sec"])
+                        if res.get("success"):
+                            last_order_times[sym] = now
+                            session_trades_counter[sym] = session_trades_counter.get(sym, 0) + 1
+                            daily_trades_counter[sym] = daily_trades_counter.get(sym, 0) + 1
+                            add_recent_log(f"✅ {sym} ({cfg['name']}) 括號單發送成功: {action} {order_qty} 單位 @ {entry_p:.{dec}f} (Order ID {res.get('parent_id')}, 時段第 {session_trades_counter[sym]}/{session_quota} 次, 今日累計 {daily_trades_counter[sym]} 次)")
 
             # 7. 更新 daemon_status.json
             status_data = {
                 "is_running": True,
                 "pid": os.getpid(),
-                "started_at": get_taipei_timestamp(),
+                "started_at": daemon_boot_time,
                 "last_heartbeat": get_taipei_timestamp(),
                 "tws_connected": is_connected,
                 "account_id": account_id,

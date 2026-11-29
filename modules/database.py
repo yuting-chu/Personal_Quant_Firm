@@ -1,6 +1,6 @@
 import sqlite3
 import os
-from typing import List, Dict, Any
+from typing import List, Dict, Any, Optional
 import pandas as pd
 from datetime import datetime
 from modules.time_utils import get_taipei_timestamp, get_taipei_datestr
@@ -22,9 +22,30 @@ def init_db():
             pnl REAL,
             strategy_type TEXT,
             reason TEXT,
-            audit_status TEXT
+            audit_status TEXT,
+            order_id INTEGER,
+            exec_id TEXT,
+            price REAL,
+            quantity REAL,
+            commission REAL
         )
     ''')
+    # 自動向後相容升級：為舊版 trade_logs 新增缺失欄位
+    c.execute("PRAGMA table_info(trade_logs)")
+    existing_cols = [r[1] for r in c.fetchall()]
+    new_cols = [
+        ("order_id", "INTEGER"),
+        ("exec_id", "TEXT"),
+        ("price", "REAL"),
+        ("quantity", "REAL"),
+        ("commission", "REAL")
+    ]
+    for col_name, col_type in new_cols:
+        if col_name not in existing_cols:
+            try:
+                c.execute(f"ALTER TABLE trade_logs ADD COLUMN {col_name} {col_type}")
+            except Exception:
+                pass
     c.execute('''
         CREATE TABLE IF NOT EXISTS macro_daily_reports (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -72,15 +93,141 @@ def init_db():
     conn.close()
 
 
-def insert_trade_log(symbol, action, pnl, strategy_type, reason, audit_status):
+def insert_trade_log(
+    symbol: str,
+    action: str,
+    pnl: float,
+    strategy_type: str,
+    reason: str,
+    audit_status: str,
+    order_id: Optional[int] = None,
+    exec_id: Optional[str] = None,
+    price: Optional[float] = None,
+    quantity: Optional[float] = None,
+    commission: float = 0.0
+):
     conn = sqlite3.connect(DB_PATH)
     c = conn.cursor()
     c.execute('''
-        INSERT INTO trade_logs (timestamp, symbol, action, pnl, strategy_type, reason, audit_status)
-        VALUES (?, ?, ?, ?, ?, ?, ?)
-    ''', (get_taipei_timestamp(), symbol, action, pnl, strategy_type, reason, audit_status))
+        INSERT INTO trade_logs (
+            timestamp, symbol, action, pnl, strategy_type, reason, audit_status,
+            order_id, exec_id, price, quantity, commission
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ''', (
+        get_taipei_timestamp(), symbol, action, float(pnl), strategy_type, reason, audit_status,
+        order_id, exec_id, price, quantity, commission
+    ))
     conn.commit()
     conn.close()
+
+
+def record_execution_fill(
+    order_id: int,
+    exec_id: str,
+    symbol: str,
+    side: str,
+    price: float,
+    shares: float,
+    commission: float = 0.0,
+    realized_pnl: float = 0.0,
+    strategy_type: str = "IBKR 實盤成交",
+    timestamp: Optional[str] = None
+) -> bool:
+    """
+    原子寫入/更新實體成交明細至 trade_logs:
+    1. 若已有相同 exec_id，更新其價格、數量、手續費、損益、狀態與時戳。
+    2. 若已有相同 order_id 的掛單尚未綁定 exec_id，原地更新該筆委託單為已成交，並更新時戳為實體成交時戳。
+    3. 若為新成交 (例如停損單/停利單觸發)，插入全新已成交紀錄。
+    防禦過濾：realized_pnl 與 commission 若為極端數值 (UNSET_DOUBLE 1.79e+308)，自動校正為 0.0。
+    net_pnl = round(realized_pnl - commission, 2)
+    """
+    conn = sqlite3.connect(DB_PATH)
+    c = conn.cursor()
+    try:
+        # 防禦極端數值 (IBKR UNSET_DOUBLE)
+        safe_pnl = 0.0 if (realized_pnl is None or abs(realized_pnl) > 1e10) else float(realized_pnl)
+        safe_comm = 0.0 if (commission is None or abs(commission) > 1e10) else float(commission)
+        net_pnl = round(safe_pnl - safe_comm, 2)
+        side_clean = "買進" if side.upper() in ["BOT", "BUY"] else "賣出"
+        act_desc = f"{side_clean} {shares} {symbol} @ 成交價 ${price:.4f}"
+        fill_ts = timestamp or get_taipei_timestamp()
+
+        # 1. 檢查 exec_id 是否已存在
+        if exec_id:
+            c.execute("SELECT id FROM trade_logs WHERE exec_id = ?", (exec_id,))
+            row = c.fetchone()
+            if row:
+                c.execute('''
+                    UPDATE trade_logs
+                    SET price = ?, quantity = ?, commission = ?, pnl = ?, audit_status = '已成交',
+                        timestamp = COALESCE(?, timestamp)
+                    WHERE exec_id = ?
+                ''', (price, shares, safe_comm, net_pnl, fill_ts if timestamp else None, exec_id))
+                conn.commit()
+                return True
+
+        # 2. 檢查是否有相同 order_id 的掛單尚未綁定 exec_id
+        if order_id and order_id > 0:
+            c.execute("SELECT id FROM trade_logs WHERE order_id = ? AND (exec_id IS NULL OR exec_id = '')", (order_id,))
+            pending_row = c.fetchone()
+            if pending_row:
+                row_id = pending_row[0]
+                c.execute('''
+                    UPDATE trade_logs
+                    SET timestamp = ?, action = ?, pnl = ?, audit_status = '已成交',
+                        exec_id = ?, price = ?, quantity = ?, commission = ?
+                    WHERE id = ?
+                ''', (fill_ts, act_desc, net_pnl, exec_id, price, shares, safe_comm, row_id))
+                conn.commit()
+                return True
+
+        # 3. 否則插入新成交紀錄
+        c.execute('''
+            INSERT INTO trade_logs (
+                timestamp, symbol, action, pnl, strategy_type, reason,
+                audit_status, order_id, exec_id, price, quantity, commission
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ''', (
+            fill_ts, symbol, act_desc, net_pnl, strategy_type,
+            f"IBKR 自動撮合成交 (OrderID: {order_id}, ExecID: {exec_id})",
+            "已成交", order_id, exec_id, price, shares, safe_comm
+        ))
+        conn.commit()
+        return True
+    except Exception as e:
+        conn.rollback()
+        raise e
+    finally:
+        conn.close()
+
+
+def update_fill_commission_pnl(exec_id: str, commission: float, realized_pnl: float) -> bool:
+    """
+    收到 IBKR commissionReport 時原子更新對應成交的 commission 與 net pnl。
+    防禦過濾極端數值 (UNSET_DOUBLE 1.79e+308)。
+    """
+    if not exec_id:
+        return False
+    conn = sqlite3.connect(DB_PATH)
+    c = conn.cursor()
+    try:
+        safe_pnl = 0.0 if (realized_pnl is None or abs(realized_pnl) > 1e10) else float(realized_pnl)
+        safe_comm = 0.0 if (commission is None or abs(commission) > 1e10) else float(commission)
+        net_pnl = round(safe_pnl - safe_comm, 2)
+        c.execute('''
+            UPDATE trade_logs
+            SET commission = ?, pnl = ?, audit_status = '已成交'
+            WHERE exec_id = ?
+        ''', (safe_comm, net_pnl, exec_id))
+        conn.commit()
+        return c.rowcount > 0
+    except Exception as e:
+        conn.rollback()
+        raise e
+    finally:
+        conn.close()
 
 
 def insert_batch_trade_logs(trades: list) -> int:
@@ -135,22 +282,22 @@ def update_all_pending_trades_status(new_status: str = "已核准 (IC Verified)"
     return updated_count
 
 
-def get_today_realized_pnl():
-    """今日（本機日期）所有交易紀錄的已實現損益加總，用於單日回撤熔斷計算。"""
+def get_today_realized_pnl() -> float:
+    """今日（台北時區日期）所有已成交交易紀錄的淨已實現損益（含手續費摩擦）加總，用於單日回撤熔斷計算。"""
     conn = sqlite3.connect(DB_PATH)
     today_str = get_taipei_datestr()
     df = pd.read_sql_query(
-        "SELECT pnl FROM trade_logs WHERE timestamp LIKE ?",
+        "SELECT pnl FROM trade_logs WHERE timestamp LIKE ? AND audit_status LIKE '%成交%'",
         conn, params=(f"{today_str}%",)
     )
     conn.close()
     return float(df['pnl'].sum()) if not df.empty else 0.0
 
 
-def get_cumulative_realized_pnl():
-    """全部歷史交易紀錄的已實現損益加總。"""
+def get_cumulative_realized_pnl() -> float:
+    """全部歷史已成交交易紀錄的淨已實現損益加總。"""
     conn = sqlite3.connect(DB_PATH)
-    df = pd.read_sql_query("SELECT pnl FROM trade_logs", conn)
+    df = pd.read_sql_query("SELECT pnl FROM trade_logs WHERE audit_status LIKE '%成交%'", conn)
     conn.close()
     return float(df['pnl'].sum()) if not df.empty else 0.0
 
