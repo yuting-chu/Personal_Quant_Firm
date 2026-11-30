@@ -4,6 +4,28 @@
 
 ---
 
+## [1.21.0] - 2026-11-30
+
+### 🛡️ 里程碑：IB Gateway 外層獨立守護進程 (Outer Watchdog)、阻塞性彈窗自動消除與防鎖號熔斷上線 (Outer Watchdog & Dialog Automation)
+
+#### 核心新增與架構落地 (Added & Architecture)
+- **🤖 IB Gateway 獨立外層守護進程 (`scripts/watchdog_ibgateway.py` & `run_gateway_watchdog.bat`)**：
+  - 實作無人值守外層監控中樞，定時探測本地 Java 進程存活性與 Port 7497 監聽狀態。
+  - 當 Port 7497 斷線超過容忍門檻（45 秒），自動呼叫 `C:\IBC\StartGateway.bat` 執行自癒重啟。
+- **🧹 Win32 API 跨 Session 阻塞性宣傳彈窗自動消除引擎 (Issue #382 Resolution)**：
+  - 掛載至 `winsta0\default` 互動桌面，以純 Python `ctypes` 枚舉系統頂層視窗。
+  - 精確鎖定標題為 `Gateway`、`Bulletin` 或宣傳廣告之阻塞性對話框（`SunAwtDialog`），自動發送 `WM_CLOSE`（`0x0010`）信號予以平滑關閉，徹底根除官方廣告卡死自動登入之長年缺陷。
+- **🚨 防暴力破解與帳號鎖死熔斷保護 (Anti-Lockout Circuit Breaker)**：
+  - 嚴格追蹤連續重啟失敗次數；若連續 3 次無法順利拉起服務，立即觸發 15 分鐘（900 秒）安全冷卻保護期，杜絕狂暴重試導致 IBKR 官方永久凍結帳號。
+- **⏸️ 每日清晨 06:28 ~ 06:33 IBC 原生重啟排程豁免窗口**：
+  - 在每日例行重啟窗口內主動進入觀察靜默期，禮讓 IBC 原生 Auto-Restart 流程，杜絕競爭衝突。
+- **📊 全域狀態持久化與桌面捷徑 (`watchdog_status.json` & 桌面批次檔)**：
+  - 即時輸出心跳與探針指標至 `watchdog_status.json`；於使用者桌面建立一鍵啟動批次檔。
+- **🧪 5 項自動化單元測試全數通過 (`tests/test_watchdog.py`)**：
+  - 覆蓋靜默窗口邊界、端口探針、特徵比對與防鎖號狀態機，保證 100% 可重現性。
+
+---
+
 ## [1.20.0] - 2026-11-29
 
 ### 🛡️ 里程碑：實盤審計重大缺陷修復、成交回報事件綁定、CME 微型外匯期貨遷移與 Bad-Tick 防禦過濾 (Production Audit Remediation & Defense Suite)

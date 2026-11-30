@@ -45,3 +45,4 @@ desktop.ini
 *.log
 *.log.*
 daemon_status.json
+watchdog_status.json
