@@ -357,5 +357,64 @@ class TestDailyReportFIFO(unittest.TestCase):
         self.assertTrue(tlt_rt["win"])
 
 
+class TestProductionHotfixRegressions(unittest.TestCase):
+    """v1.21.1 實盤日誌回歸測試：微型日圓 ATR 精度、datetime.min 溢位防護與跨 Client 撤單鎖"""
+
+    def test_m6j_atr_precision_preserved(self):
+        from scripts.daemon_auto_trader import round_asset_atr
+        # /M6J 報價小數位 7，15M ATR ~0.0000024 絕不可被四捨五入歸零
+        m6j_atr = round_asset_atr(0.0000024, 7)
+        self.assertGreater(m6j_atr, 0.0)
+        self.assertAlmostEqual(m6j_atr, 0.0000024, places=7)
+        # 一般商品至少保留 5 位精度
+        self.assertAlmostEqual(round_asset_atr(12.016984, 2), 12.01698, places=5)
+
+    def test_resolve_submission_time_blocks_datetime_min_overflow(self):
+        from scripts.daemon_auto_trader import resolve_order_submission_time
+        now = datetime(2026, 12, 1, 23, 30, 0)
+        sub_map = {}
+        # 模擬撤單後被設為 datetime.min 的哨兵狀態
+        last_map = {"USDJPY": datetime.min}
+        sub_time = resolve_order_submission_time(27, "USDJPY", now, sub_map, last_map, fallback_minutes=25)
+        elapsed_min = (now - sub_time).total_seconds() / 60.0
+        self.assertAlmostEqual(elapsed_min, 25.0, places=2)
+        self.assertLess(elapsed_min, 100.0)
+
+    def test_can_manage_stale_order_guards_client_id_and_retry_cap(self):
+        from scripts.daemon_auto_trader import can_manage_stale_order
+
+        class _Order:
+            def __init__(self, oid, parent_id, cid):
+                self.orderId = oid
+                self.parentId = parent_id
+                self.clientId = cid
+
+        class _Status:
+            def __init__(self, status):
+                self.status = status
+
+        class _Trade:
+            def __init__(self, oid, parent_id, cid, status):
+                self.order = _Order(oid, parent_id, cid)
+                self.orderStatus = _Status(status)
+
+        # 1. 跨 clientId (411 vs 401) 必須被阻擋，防止 IBKR Error 10147
+        foreign_trade = _Trade(oid=27, parent_id=0, cid=411, status="Submitted")
+        self.assertFalse(can_manage_stale_order(foreign_trade, 401, {}))
+        # Master clientId == 0 才允許跨 clientId 管理
+        self.assertTrue(can_manage_stale_order(foreign_trade, 0, {}))
+
+        # 2. 同 clientId 且 Submitted -> 允許
+        own_trade = _Trade(oid=8021, parent_id=0, cid=401, status="Submitted")
+        self.assertTrue(can_manage_stale_order(own_trade, 401, {}))
+
+        # 3. PendingCancel 狀態 -> 禁止重複送撤單
+        pending_cancel_trade = _Trade(oid=8021, parent_id=0, cid=401, status="PendingCancel")
+        self.assertFalse(can_manage_stale_order(pending_cancel_trade, 401, {}))
+
+        # 4. 已達最大撤單次數上限 (2 次) -> 停止重試
+        self.assertFalse(can_manage_stale_order(own_trade, 401, {8021: 2}, max_attempts=2))
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -4,6 +4,28 @@
 
 ---
 
+## [1.21.1] - 2026-12-02
+
+### 🔧 實盤日誌缺陷快速熱修與可觀測性補完 (Production Hotfix & Watchdog Dashboard)
+
+#### 修復與優化 (Fixed & Enhanced)
+- **🐛 修復 Watchdog 自動重啟觸發 Windows `WinError 87` 與殘留進程問題 (`scripts/watchdog_ibgateway.py`)**：
+  - 移除互斥之 `DETACHED_PROCESS` 旗標，改採合法單一 `CREATE_NEW_CONSOLE` (`get_launch_creationflags()`)，解決今日清晨自動重啟連續 3 次報錯 `[WinError 87] 參數錯誤` 之致命缺陷。
+  - 進程查詢改採 `Win32_Process` 命令列過濾（僅鎖定 IB Gateway / IBC Java 進程），並於 Port 7497 逾時重啟前自動清理無回應之殘留 Java 進程（`terminate_stale_ib_java_processes`）。
+  - 修正重試次數與冷卻解除狀態機，並新增 `total_dismissed_popups` 累計攔截計數。
+- **🛑 修復陳舊掛單刷新「逾時 10 億分鐘」溢位與 `Error 10147` 無限撤單迴圈 (`scripts/daemon_auto_trader.py`)**：
+  - 新增 `resolve_order_submission_time()` 過濾 `datetime.min`（西元 1 年）哨兵值，根除逾時顯示 `1,065,527,949.5 分鐘` 之數值溢位。
+  - 新增 `can_manage_stale_order()` 權限守門：僅刷新屬於本進程 `clientId`（或 master `0`）、非 `PendingCancel` 且重試次數未達上限（預設 2 次）之母單；同步套用至淨部位沖銷撤單，徹底阻斷 `Error 10147` 洗版與 521 MB 日誌爆炸。
+- **📐 修復 `/M6J` 微型日圓期貨 ATR 被四捨五入歸零 (`scripts/daemon_auto_trader.py` & `views/tab_daemon.py`)**：
+  - 新增 `round_asset_atr(atr, dec)`，對 7 位小數報價商品保留完整精度（`max(5, dec)`），並修正 yfinance 下載異常時之 ATR 預設值為商品專屬尺度，消除 `/M6J` `atr = 0.0` 問題。
+  - 前台 9 大資產矩陣依各商品 `dec` 動態格式化 ATR、遲滯帶與報價小數位。
+- **🖥️ Streamlit 看板整合 Watchdog 外層守護狀態列 (`views/tab_daemon.py`)**：
+  - 新增 `read_watchdog_status()`，即時呈現 Watchdog PID、Port 7497 監聽狀態、防鎖號冷卻倒數、累計攔截彈窗次數與一鍵啟動按鈕；強化 Windows `is_pid_alive()` 採用 `GetExitCodeProcess == STILL_ACTIVE` 精確檢驗。
+- **🧪 擴充回歸單元測試 (`tests/test_watchdog.py` & `tests/test_audit_remediation.py`)**：
+  - 新增 5 項針對本次熱修的回歸測試，全套 26 項單元測試 100% 通過。
+
+---
+
 ## [1.21.0] - 2026-11-30
 
 ### 🛡️ 里程碑：IB Gateway 外層獨立守護進程 (Outer Watchdog)、阻塞性彈窗自動消除與防鎖號熔斷上線 (Outer Watchdog & Dialog Automation)

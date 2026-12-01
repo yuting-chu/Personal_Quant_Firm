@@ -122,21 +122,48 @@ def is_in_scheduled_grace_period(now: datetime = None) -> bool:
 
 
 def get_ib_java_pids() -> list[int]:
-    """獲取正在運行的 Java / IB Gateway 進程 ID 列表"""
+    """獲取正在運行的 IB Gateway / IBC 專屬 Java 進程 ID 列表（嚴格過濾命令列，避免誤殺其他 Java 應用）"""
     pids = []
     try:
+        ps_cmd = (
+            "Get-CimInstance Win32_Process -Filter \"Name='java.exe'\" -ErrorAction SilentlyContinue | "
+            "Where-Object { $_.CommandLine -match 'ibgateway|ibcalpha|\\\\Jts\\\\' } | "
+            "Select-Object -ExpandProperty ProcessId"
+        )
         output = subprocess.check_output(
-            ["powershell", "-NoProfile", "-Command", "Get-Process java -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Id"],
+            ["powershell", "-NoProfile", "-Command", ps_cmd],
             text=True,
-            timeout=5.0
+            timeout=6.0
         )
         for line in output.strip().splitlines():
             line = line.strip()
             if line.isdigit():
                 pids.append(int(line))
-    except Exception:
-        pass
+    except Exception as e:
+        logger.debug(f"查詢 IB Gateway Java PID 失敗: {e}")
     return pids
+
+
+def terminate_stale_ib_java_processes(pids: list[int], dry_run: bool = False) -> list[int]:
+    """清理無回應或停滯於登出畫面的殘留 IB Gateway Java 進程，避免重啟雙開衝突"""
+    terminated = []
+    for pid in pids:
+        if dry_run:
+            logger.info(f"🔍 [Dry-Run] 模擬終止殘留 IB Gateway Java 進程 PID={pid}")
+            terminated.append(pid)
+            continue
+        try:
+            logger.warning(f"🧹 [清理殘留] Port 未開啟且進程停滯，正在終止殘留 IB Gateway 進程 PID={pid}...")
+            subprocess.run(
+                ["taskkill", "/F", "/PID", str(pid)],
+                capture_output=True,
+                text=True,
+                timeout=5.0
+            )
+            terminated.append(pid)
+        except Exception as e:
+            logger.warning(f"⚠️ 終止殘留進程 PID={pid} 失敗: {e}")
+    return terminated
 
 
 # ==========================================
@@ -201,6 +228,15 @@ def find_and_dismiss_blocking_dialogs(dry_run: bool = False) -> list[dict]:
 # ==========================================
 # IB Gateway 啟動器 (Launcher)
 # ==========================================
+def get_launch_creationflags() -> int:
+    """
+    回傳 Windows 合法的 CreateProcess 旗標。
+    注意：Win32 API 規定 CREATE_NEW_CONSOLE 與 DETACHED_PROCESS 互斥，
+    同時傳入必定引發 [WinError 87] 參數錯誤，故僅使用 CREATE_NEW_CONSOLE。
+    """
+    return getattr(subprocess, "CREATE_NEW_CONSOLE", 0) if os.name == "nt" else 0
+
+
 def launch_ibgateway(dry_run: bool = False) -> bool:
     """呼叫 C:\\IBC\\StartGateway.bat 啟動 IB Gateway 全自動登入"""
     if not os.path.exists(IBC_START_BAT_PATH):
@@ -216,7 +252,7 @@ def launch_ibgateway(dry_run: bool = False) -> bool:
         subprocess.Popen(
             ["cmd.exe", "/c", IBC_START_BAT_PATH],
             cwd=os.path.dirname(IBC_START_BAT_PATH),
-            creationflags=subprocess.CREATE_NEW_CONSOLE | getattr(subprocess, "DETACHED_PROCESS", 0x00000008),
+            creationflags=get_launch_creationflags(),
             close_fds=True
         )
         return True
@@ -234,7 +270,8 @@ def update_status_json(
     java_running: bool,
     consecutive_retries: int,
     cooldown_until: datetime = None,
-    last_dismissed_count: int = 0
+    last_dismissed_count: int = 0,
+    total_dismissed_popups: int = 0
 ):
     """寫入 watchdog_status.json 提供全局可觀測性"""
     now = datetime.now()
@@ -253,7 +290,8 @@ def update_status_json(
         "cooldown_remaining_sec": cooldown_remaining_sec,
         "cooldown_until": cooldown_until.strftime("%Y-%m-%d %H:%M:%S") if cooldown_until else None,
         "in_scheduled_grace_period": is_in_scheduled_grace_period(now),
-        "last_dismissed_popups": last_dismissed_count
+        "last_dismissed_popups": last_dismissed_count,
+        "total_dismissed_popups": total_dismissed_popups
     }
 
     tmp_path = STATUS_JSON_PATH + ".tmp"
@@ -285,6 +323,7 @@ def run_watchdog(
     disconnect_first_detected_at: datetime | None = None
     consecutive_failures = 0
     cooldown_until: datetime | None = None
+    total_dismissed_popups = 0
     last_log_heartbeat = datetime.now() - timedelta(minutes=5)
 
     while True:
@@ -295,7 +334,7 @@ def run_watchdog(
             logger.info("⏸️ [排程維護窗口] 當前為每日 06:28 ~ 06:33，禮讓 IBC 原生 Auto-Restart 流程，暫停主動干預。")
             disconnect_first_detected_at = None
             consecutive_failures = 0
-            update_status_json(True, False, True, 0, None, 0)
+            update_status_json(True, False, True, 0, None, 0, total_dismissed_popups)
             if run_once:
                 break
             time.sleep(interval_sec)
@@ -304,6 +343,7 @@ def run_watchdog(
         # 2. 自動探測並清除阻塞性彈窗 (Issue #382)
         dismissed = find_and_dismiss_blocking_dialogs(dry_run=dry_run)
         dismissed_count = len(dismissed)
+        total_dismissed_popups += dismissed_count
 
         # 3. 健康探針檢查 (Port 7497 與 Java 進程)
         port_open = is_port_open(port=port)
@@ -324,7 +364,7 @@ def run_watchdog(
             disconnect_first_detected_at = None
             consecutive_failures = 0
             cooldown_until = None
-            update_status_json(True, True, java_running, 0, None, dismissed_count)
+            update_status_json(True, True, java_running, 0, None, dismissed_count, total_dismissed_popups)
         else:
             # 服務中斷或尚未開啟
             if disconnect_first_detected_at is None:
@@ -333,32 +373,45 @@ def run_watchdog(
 
             elapsed_disconnect = (now - disconnect_first_detected_at).total_seconds()
 
+            # 冷卻期滿後自動解除並重置計數器，允許新一輪安全恢復
+            if cooldown_until is not None and now >= cooldown_until:
+                logger.info("🔓 [冷卻期結束] 15 分鐘防鎖號冷卻已屆滿，重置重試計數器並恢復監控。")
+                cooldown_until = None
+                consecutive_failures = 0
+                disconnect_first_detected_at = now
+                elapsed_disconnect = 0.0
+
             # 檢查是否處於防鎖號冷卻保護期
             in_cooldown = cooldown_until is not None and now < cooldown_until
 
             if in_cooldown:
                 remain = int((cooldown_until - now).total_seconds())
                 logger.warning(f"🛑 [防鎖號冷卻中] 為保護 IBKR 帳號免遭永久封鎖，目前處於安全冷卻期 (剩餘 {remain} 秒)，暫不發起重啟。")
-                update_status_json(False, False, java_running, consecutive_failures, cooldown_until, dismissed_count)
+                update_status_json(False, False, java_running, consecutive_failures, cooldown_until, dismissed_count, total_dismissed_popups)
             elif elapsed_disconnect >= tolerance_sec:
                 # 斷線超過容忍門檻，啟動重啟判定
-                consecutive_failures += 1
-                logger.warning(f"🚨 [斷線超時] Port {port} 連續斷線達 {int(elapsed_disconnect)} 秒 (門檻 {tolerance_sec}s)！發起第 {consecutive_failures}/{MAX_CONSECUTIVE_RETRY} 次自癒重啟...")
-
                 if consecutive_failures >= MAX_CONSECUTIVE_RETRY:
                     cooldown_until = now + timedelta(seconds=LOCKOUT_COOLDOWN_SEC)
-                    logger.error(f"❌ [觸發防鎖號熔斷] 連續重啟失敗達 {consecutive_failures} 次！強制啟動 {LOCKOUT_COOLDOWN_SEC//60} 分鐘安全冷卻，防止官方鎖號！")
+                    logger.error(f"❌ [觸發防鎖號熔斷] 連續 {consecutive_failures} 次自癒重啟後 Port {port} 仍未恢復！強制啟動 {LOCKOUT_COOLDOWN_SEC//60} 分鐘安全冷卻，防止官方鎖號！")
                     disconnect_first_detected_at = now
-                    update_status_json(False, False, java_running, consecutive_failures, cooldown_until, dismissed_count)
+                    update_status_json(False, False, java_running, consecutive_failures, cooldown_until, dismissed_count, total_dismissed_popups)
                 else:
-                    # 執行重啟
+                    consecutive_failures += 1
+                    logger.warning(f"🚨 [斷線超時] Port {port} 連續斷線達 {int(elapsed_disconnect)} 秒 (門檻 {tolerance_sec}s)！發起第 {consecutive_failures}/{MAX_CONSECUTIVE_RETRY} 次自癒重啟...")
+                    # 若殘留殭屍 IB Gateway Java 進程，先安全清理再重新拉起
+                    if java_pids:
+                        terminate_stale_ib_java_processes(java_pids, dry_run=dry_run)
+                        if not dry_run:
+                            time.sleep(2.0)
                     launch_success = launch_ibgateway(dry_run=dry_run)
                     if launch_success:
-                        logger.info("⏳ 已送出啟動命令，給予 30 秒寬限等待 Java 與 API Socket 建立...")
-                        disconnect_first_detected_at = now  # 重置計時給予初始化窗口
-                    update_status_json(False, False, java_running, consecutive_failures, None, dismissed_count)
+                        logger.info(f"⏳ 已送出啟動命令，給予 {tolerance_sec} 秒寬限等待 Java 與 API Socket 建立...")
+                    else:
+                        logger.warning(f"⚠️ 本次啟動命令失敗，等待 {tolerance_sec} 秒後再評估下一次重試...")
+                    disconnect_first_detected_at = now  # 無論成功或失敗均重置計時，避免每 10 秒連環轟炸
+                    update_status_json(False, False, java_running, consecutive_failures, None, dismissed_count, total_dismissed_popups)
             else:
-                update_status_json(False, False, java_running, consecutive_failures, None, dismissed_count)
+                update_status_json(False, False, java_running, consecutive_failures, None, dismissed_count, total_dismissed_popups)
 
         if run_once:
             break

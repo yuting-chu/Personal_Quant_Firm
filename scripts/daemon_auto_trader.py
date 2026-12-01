@@ -225,6 +225,8 @@ ASSET_CONFIG = {
 running = True
 last_order_times = {}            # {symbol: timestamp}
 order_submission_times = {}      # {orderId: timestamp}
+stale_cancel_attempts = {}       # {orderId: int} 記錄每筆陳舊單撤單重試次數，防 Error 10147 無限迴圈
+MAX_STALE_CANCEL_ATTEMPTS = 2    # 單一委託最大撤單嘗試次數，超過即停止重試
 daily_trades_counter = {}        # {symbol: count} 記錄當日各標的開倉次數
 session_trades_counter = {}      # {symbol: count} 記錄當前時段各標的開倉次數
 current_trading_date = ""        # 交易日記錄 (YYYY-MM-DD)
@@ -233,6 +235,65 @@ current_session_name = ""        # 交易時段中文名稱
 trailing_stop_triggered = set()  # 已觸發保本止損之 Order ID 集合
 circuit_breaker_active = False
 recent_logs: List[str] = []
+
+
+def round_asset_atr(atr: float, dec: int) -> float:
+    """
+    依標的報價小數位動態保留 ATR 精度（至少 5 位，微型日圓 /M6J 等極小報價保留 7 位），
+    徹底杜絕低價期貨 ATR 被四捨五入歸零 (0.0)。
+    """
+    precision = max(5, int(dec))
+    return round(float(atr), precision)
+
+
+def resolve_order_submission_time(
+    oid: int,
+    sym_clean: str,
+    now: datetime,
+    submission_map: Dict[int, datetime],
+    last_order_map: Dict[str, datetime],
+    fallback_minutes: int = 25
+) -> datetime:
+    """
+    安全解析母單提交時間：嚴格過濾 datetime.min (西元 0001 年) 等哨兵值，
+    杜絕出現「逾時 1,065,527,949 分鐘」之數值溢位。
+    """
+    existing = submission_map.get(oid)
+    if existing and existing > datetime(2020, 1, 1):
+        return existing
+
+    last_t = last_order_map.get(sym_clean)
+    if last_t and last_t > datetime(2020, 1, 1):
+        submission_map[oid] = last_t
+        return last_t
+
+    fallback_t = now - timedelta(minutes=fallback_minutes)
+    submission_map[oid] = fallback_t
+    return fallback_t
+
+
+def can_manage_stale_order(
+    trade: Any,
+    current_client_id: int,
+    cancel_attempts: Dict[int, int],
+    max_attempts: int = MAX_STALE_CANCEL_ATTEMPTS
+) -> bool:
+    """
+    判斷委託是否允許由本進程執行陳舊掛單撤銷：
+    1. 必須為主母單 (parentId == 0) 且狀態為 Submitted / PreSubmitted（排除 PendingCancel）。
+    2. 必須屬於本進程 clientId（或 master clientId == 0），避免跨 Client 撤單觸發 IBKR Error 10147。
+    3. 撤單重試次數未超過上限 (預設 2 次)，徹底阻斷無限撤單與巨量日誌爆炸。
+    """
+    if trade.order.parentId != 0:
+        return False
+    if trade.orderStatus.status not in ("Submitted", "PreSubmitted"):
+        return False
+    order_cid = getattr(trade.order, "clientId", None)
+    if current_client_id != 0 and order_cid is not None and order_cid != current_client_id:
+        return False
+    if cancel_attempts.get(trade.order.orderId, 0) >= max_attempts:
+        return False
+    return True
 
 
 def compute_adx_indicator(high_series, low_series, close_series, period: int = 14) -> float:
@@ -282,7 +343,8 @@ def fetch_multi_asset_regimes_and_atr() -> Dict[str, Dict[str, Any]]:
             try:
                 df = data[yf_t] if yf_t in data else pd.DataFrame()
                 if df.empty or len(df.dropna()) < 25:
-                    results[sym] = {"regime": "NEUTRAL", "atr": 1.0, "adx": 25.0, "price": cfg["default_price"], "ema50": cfg["default_price"], "band": 0.25}
+                    fb_atr = round_asset_atr(cfg["min_sl"] / max(cfg.get("k2", 1.8), 1.0), cfg["dec"])
+                    results[sym] = {"regime": "NEUTRAL", "atr": fb_atr, "adx": 25.0, "price": cfg["default_price"], "ema50": cfg["default_price"], "band": round(fb_atr * 0.25, cfg["dec"])}
                     continue
                 high = df["High"].dropna()
                 low = df["Low"].dropna()
@@ -317,18 +379,20 @@ def fetch_multi_asset_regimes_and_atr() -> Dict[str, Dict[str, Any]]:
 
                 results[sym] = {
                     "regime": regime,
-                    "atr": round(atr, 5),
+                    "atr": round_asset_atr(atr, cfg["dec"]),
                     "adx": round(adx_val, 2),
                     "price": round(cur_p, cfg["dec"]),
                     "ema50": round(cur_ema, cfg["dec"]),
                     "band": round(hysteresis_band, cfg["dec"])
                 }
             except Exception:
-                results[sym] = {"regime": "NEUTRAL", "atr": 1.0, "adx": 25.0, "price": cfg["default_price"], "ema50": cfg["default_price"], "band": 0.25}
+                fb_atr = round_asset_atr(cfg["min_sl"] / max(cfg.get("k2", 1.8), 1.0), cfg["dec"])
+                results[sym] = {"regime": "NEUTRAL", "atr": fb_atr, "adx": 25.0, "price": cfg["default_price"], "ema50": cfg["default_price"], "band": round(fb_atr * 0.25, cfg["dec"])}
     except Exception as e:
         logger.warning(f"批次 ATR/Regime 下載異常: {e}")
         for sym, cfg in ASSET_CONFIG.items():
-            results[sym] = {"regime": "NEUTRAL", "atr": 1.0, "adx": 25.0, "price": cfg["default_price"], "ema50": cfg["default_price"], "band": 0.25}
+            fb_atr = round_asset_atr(cfg["min_sl"] / max(cfg.get("k2", 1.8), 1.0), cfg["dec"])
+            results[sym] = {"regime": "NEUTRAL", "atr": fb_atr, "adx": 25.0, "price": cfg["default_price"], "ema50": cfg["default_price"], "band": round(fb_atr * 0.25, cfg["dec"])}
 
     return results
 
@@ -693,6 +757,15 @@ def run_daemon(interval_sec: int = 20, run_once: bool = False, port: int = 7497)
                 safe_sleep(0.5, engine)
                 open_trades = engine.ib.openTrades()
                 open_trades_count = len(open_trades)
+                active_oids = {ot.order.orderId for ot in open_trades}
+                # 清理已不在活躍委託清單中的舊 orderId 狀態，防止記憶體洩漏
+                for stale_oid in list(stale_cancel_attempts.keys()):
+                    if stale_oid not in active_oids:
+                        del stale_cancel_attempts[stale_oid]
+                for stale_oid in list(order_submission_times.keys()):
+                    if stale_oid not in active_oids:
+                        del order_submission_times[stale_oid]
+
                 for ot in open_trades:
                     sym_clean = ot.contract.symbol
                     if ot.contract.secType == "CONTFUT" or ot.contract.secType == "FUT":
@@ -708,20 +781,22 @@ def run_daemon(interval_sec: int = 20, run_once: bool = False, port: int = 7497)
                         active_symbols.add("/MJY")
                         active_symbols.add("MJY")
 
-                    # 登記有效中的母單 (Parent Limit Order)
-                    if ot.order.parentId == 0 and ot.orderStatus.status in ["Submitted", "PreSubmitted"]:
+                    # 僅登記本進程有權限管理、非 PendingCancel、且未達撤單上限的有效母單 (防跨 ClientId Error 10147)
+                    if can_manage_stale_order(ot, engine.client_id, stale_cancel_attempts):
                         parent_orders[sym_clean] = ot
-                        if ot.order.orderId not in order_submission_times:
-                            # 優先取既有 last_order_times 或初次登記時間
-                            order_submission_times[ot.order.orderId] = last_order_times.get(sym_clean, now - timedelta(minutes=25))
+                        resolve_order_submission_time(
+                            ot.order.orderId, sym_clean, now, order_submission_times, last_order_times
+                        )
 
             # 5.5 陳舊訂單【時間(20分) + 空間偏離】雙重檢測與動態刷新 (Stale Order Dynamic Refresh, 週末休市時段暫停)
             if is_connected and not circuit_breaker_active and sess_code_check != "WEEKEND_CLOSED" and parent_orders:
                 engine.ib.reqMarketDataType(3)
                 for sym, ot in list(parent_orders.items()):
                     oid = ot.order.orderId
-                    sub_time = order_submission_times.get(oid, now - timedelta(minutes=25))
-                    elapsed_min = (now - sub_time).total_seconds() / 60.0
+                    sub_time = resolve_order_submission_time(
+                        oid, sym, now, order_submission_times, last_order_times
+                    )
+                    elapsed_min = max(0.0, (now - sub_time).total_seconds() / 60.0)
 
                     # 條件一：掛單時間 >= 20 分鐘
                     if elapsed_min >= (STALE_TIMEOUT_SECONDS / 60.0):
@@ -750,17 +825,19 @@ def run_daemon(interval_sec: int = 20, run_once: bool = False, port: int = 7497)
 
                             # 條件二：現價偏離已拉開超過安全閾值 (市場重心已跑遠)
                             if distance >= drift_limit:
-                                add_recent_log(f"🔄 【陳舊單動態刷新】{sym} 掛單已排隊 {elapsed_min:.1f} 分鐘且現價偏離 {distance:.4f} (閾值 {drift_limit})！")
-                                add_recent_log(f"🛑 撤銷舊掛單 (Order ID {oid} @ {lmt_price})，依最新現價 {curr_mkt} 重新計算佈局...")
+                                attempt_no = stale_cancel_attempts.get(oid, 0) + 1
+                                stale_cancel_attempts[oid] = attempt_no
+                                add_recent_log(f"🔄 【陳舊單動態刷新】{sym} 掛單已排隊 {elapsed_min:.1f} 分鐘且現價偏離 {distance:.5f} (閾值 {drift_limit})！")
+                                add_recent_log(f"🛑 撤銷舊掛單 (Order ID {oid} @ {lmt_price}, 第 {attempt_no}/{MAX_STALE_CANCEL_ATTEMPTS} 次嘗試)，依最新現價 {curr_mkt} 重新計算佈局...")
                                 engine.ib.cancelOrder(ot.order)
                                 safe_sleep(1.0, engine)
+                                if attempt_no >= MAX_STALE_CANCEL_ATTEMPTS:
+                                    add_recent_log(f"⚠️ Order ID {oid} 已達撤單嘗試上限 ({MAX_STALE_CANCEL_ATTEMPTS} 次)，若未撤銷將停止重複送單以防日誌洗版。")
                                 if sym in active_symbols:
                                     active_symbols.remove(sym)
                                 if sym.replace("/", "") in active_symbols:
                                     active_symbols.remove(sym.replace("/", ""))
                                 last_order_times[sym] = datetime.min
-                                if oid in order_submission_times:
-                                    del order_submission_times[oid]
 
             # 5.6 自適應保本追蹤止損 (Adaptive Breakeven Trailing Stop, 週末休市時段暫停)
             # 當持倉浮盈達到目標 50% 時，自動將未成交之 Stop Loss 單平移至進場保本價 (+1.0 點 / +0.05 點)
@@ -970,7 +1047,10 @@ def run_daemon(interval_sec: int = 20, run_once: bool = False, port: int = 7497)
                             add_recent_log(f"🛑 立即撤銷 {sym} 現存掛單並送出市價平多單，杜絕逆勢鎖倉！")
                             for ot in list(engine.ib.openTrades()):
                                 c_s = ot.contract.symbol
-                                if c_s == sym_clean or f"/{c_s}" == sym:
+                                sym_match = (c_s == sym_clean or f"/{c_s}" == sym or (sym == "/M6J" and c_s == "MJY"))
+                                order_cid = getattr(ot.order, "clientId", None)
+                                cid_ok = (engine.client_id == 0 or order_cid is None or order_cid == engine.client_id)
+                                if sym_match and cid_ok and ot.orderStatus.status in ("Submitted", "PreSubmitted"):
                                     engine.ib.cancelOrder(ot.order)
                             safe_sleep(0.5, engine)
                             c_close = engine.make_contract(sym, cfg["sec"])
@@ -991,7 +1071,10 @@ def run_daemon(interval_sec: int = 20, run_once: bool = False, port: int = 7497)
                             add_recent_log(f"🛑 立即撤銷 {sym} 現存掛單並送出市價平空單，杜絕逆勢鎖倉！")
                             for ot in list(engine.ib.openTrades()):
                                 c_s = ot.contract.symbol
-                                if c_s == sym_clean or f"/{c_s}" == sym:
+                                sym_match = (c_s == sym_clean or f"/{c_s}" == sym or (sym == "/M6J" and c_s == "MJY"))
+                                order_cid = getattr(ot.order, "clientId", None)
+                                cid_ok = (engine.client_id == 0 or order_cid is None or order_cid == engine.client_id)
+                                if sym_match and cid_ok and ot.orderStatus.status in ("Submitted", "PreSubmitted"):
                                     engine.ib.cancelOrder(ot.order)
                             safe_sleep(0.5, engine)
                             c_close = engine.make_contract(sym, cfg["sec"])

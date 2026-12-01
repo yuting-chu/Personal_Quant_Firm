@@ -33,7 +33,9 @@ from modules.industry_engine import update_and_generate_industry_report
 
 PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 STATUS_FILE = os.path.join(PROJECT_ROOT, "daemon_status.json")
+WATCHDOG_STATUS_FILE = os.path.join(PROJECT_ROOT, "watchdog_status.json")
 DAEMON_SCRIPT = os.path.join(PROJECT_ROOT, "scripts", "daemon_auto_trader.py")
+WATCHDOG_SCRIPT = os.path.join(PROJECT_ROOT, "scripts", "watchdog_ibgateway.py")
 
 # 9 大核心資產元數據配置
 ASSET_METADATA = [
@@ -71,18 +73,42 @@ def read_daemon_status() -> dict:
     return {"is_running": False, "pid": None, "last_heartbeat": "未知", "tws_connected": False}
 
 
+def read_watchdog_status() -> dict:
+    """讀取 IB Gateway 外層守護進程 (Watchdog) 狀態檔案"""
+    if os.path.exists(WATCHDOG_STATUS_FILE):
+        try:
+            with open(WATCHDOG_STATUS_FILE, "r", encoding="utf-8") as f:
+                return json.load(f)
+        except Exception:
+            pass
+    return {
+        "watchdog_running": False,
+        "watchdog_pid": None,
+        "last_heartbeat": "未啟動",
+        "is_healthy": False,
+        "port_7497_listening": False,
+        "is_in_lockout_cooldown": False,
+        "cooldown_remaining_sec": 0,
+        "total_dismissed_popups": 0,
+        "last_dismissed_popups": 0
+    }
+
+
 def is_pid_alive(pid: int) -> bool:
-    """檢測 PID 是否在 Windows 系統中存活用戶進程"""
+    """檢測 PID 是否在 Windows 系統中處於真實存活狀態 (STILL_ACTIVE == 259)"""
     if not pid:
         return False
     try:
         import ctypes
         kernel32 = ctypes.windll.kernel32
         PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
-        handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+        STILL_ACTIVE = 259
+        handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
         if handle:
+            exit_code = ctypes.c_ulong()
+            ok = kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code))
             kernel32.CloseHandle(handle)
-            return True
+            return bool(ok and exit_code.value == STILL_ACTIVE)
         return False
     except Exception:
         return False
@@ -158,6 +184,60 @@ def render(api_key: str = ""):
         with col_stat4:
             active_orders = status_data.get("open_trades_count", 0)
             st.metric("TWS 活躍委託數", f"{active_orders} 筆", f"風控乘數: {status_data.get('risk_multiplier', 1.0)}x")
+
+        # 1.5 IB Gateway 外層守護進程 (Outer Watchdog) 狀態監控列
+        wd_status = read_watchdog_status()
+        wd_pid = wd_status.get("watchdog_pid")
+        wd_alive = bool(wd_status.get("watchdog_running", False) and is_pid_alive(wd_pid)) if wd_pid else False
+        wd_port_ok = wd_status.get("port_7497_listening", False)
+        wd_cooldown = wd_status.get("is_in_lockout_cooldown", False)
+        wd_cooldown_sec = wd_status.get("cooldown_remaining_sec", 0)
+        wd_popups = wd_status.get("total_dismissed_popups", wd_status.get("last_dismissed_popups", 0))
+        wd_grace = wd_status.get("in_scheduled_grace_period", False)
+        wd_hb = wd_status.get("last_heartbeat", "無紀錄")
+
+        wd_c1, wd_c2 = st.columns([4.2, 1.0])
+        with wd_c1:
+            if wd_alive:
+                if wd_cooldown:
+                    st.error(
+                        f"🛡️ **Watchdog 外層守護 (PID `{wd_pid}`)**: 🛑 防鎖號冷卻中（剩餘 `{wd_cooldown_sec}s`）"
+                        f" ｜ Port 7497: `{'開啟' if wd_port_ok else '關閉'}` ｜ 累計攔截彈窗: `{wd_popups}` 次 ｜ 心跳: `{wd_hb}`"
+                    )
+                elif wd_grace:
+                    st.info(
+                        f"🛡️ **Watchdog 外層守護 (PID `{wd_pid}`)**: ⏸️ 06:28–06:33 IBC 排程重啟靜默窗口"
+                        f" ｜ 累計攔截彈窗: `{wd_popups}` 次 ｜ 心跳: `{wd_hb}`"
+                    )
+                elif wd_port_ok:
+                    st.success(
+                        f"🛡️ **Watchdog 外層守護 (PID `{wd_pid}`)**: 🟢 正常運作 ｜ Port 7497: `監聽中`"
+                        f" ｜ 累計攔截彈窗: `{wd_popups}` 次 ｜ 心跳: `{wd_hb}`"
+                    )
+                else:
+                    st.warning(
+                        f"🛡️ **Watchdog 外層守護 (PID `{wd_pid}`)**: 🟡 偵測到 Port 7497 未開放，監控自癒中"
+                        f" ｜ 連續重試: `{wd_status.get('consecutive_failures', 0)}/3` ｜ 心跳: `{wd_hb}`"
+                    )
+            else:
+                st.warning(f"🛡️ **Watchdog 外層守護**: ⚪ 離線（上次心跳: `{wd_hb}`）— 建議啟動以自動攔截 Issue #382 廣告彈窗與斷線自癒。")
+
+        with wd_c2:
+            if not wd_alive:
+                if st.button("🛡️ 啟動 Watchdog", use_container_width=True):
+                    try:
+                        proc = subprocess.Popen(
+                            [sys.executable, WATCHDOG_SCRIPT, "--port", "7497", "--interval", "10", "--tolerance", "45"],
+                            cwd=PROJECT_ROOT,
+                            creationflags=subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0
+                        )
+                        st.toast(f"✅ Watchdog 外層守護已啟動！(PID: {proc.pid})")
+                        time.sleep(1)
+                        st.rerun()
+                    except Exception as e:
+                        st.error(f"啟動 Watchdog 失敗: {e}")
+            else:
+                st.button("🛡️ 守護中", disabled=True, use_container_width=True)
 
         st.markdown("---")
 
@@ -302,6 +382,8 @@ def render(api_key: str = ""):
             sess_cnt = session_trades.get(sym, 0)
 
             cfg_item = ASSET_CONFIG.get(sym, {})
+            dec = int(cfg_item.get("dec", 4 if (0 < price < 2) else 2))
+            atr_dec = max(2, dec)
             sized_qty = compute_volatility_sized_quantity(sym, cfg_item, atr if atr > 0 else 1.0)
 
             spec = SESSION_SPECS.get(sym, {"allowed": ["US_RTH"], "quotas": {"US_RTH": 3}})
@@ -334,11 +416,11 @@ def render(api_key: str = ""):
                 "資產屬性定位": item["asset_class"],
                 "50 EMA 趨勢體制": reg_display,
                 "風平動態規模": f"{sized_qty} 單位" if (atr > 0) else "計算中",
-                "15M ATR 波動度": f"{atr:.4f}" if (atr > 0 and atr < 1) else (f"{atr:.2f}" if atr > 0 else "計算中"),
+                "15M ATR 波動度": f"{atr:.{atr_dec}f}" if atr > 0 else "計算中",
                 "14D ADX 強度": f"{adx:.1f}" if adx > 0 else "25.0",
-                "遲滯帶 (±0.25 ATR)": f"±{band:.4f}" if (band > 0 and band < 1) else (f"±{band:.2f}" if band > 0 else "計算中"),
-                "最新參考價": f"{price:,.4f}" if (price > 0 and price < 2) else (f"{price:,.2f}" if price > 0 else "連線中"),
-                "50 EMA 基準": f"{ema50:,.4f}" if (ema50 > 0 and ema50 < 2) else (f"{ema50:,.2f}" if ema50 > 0 else "連線中"),
+                "遲滯帶 (±0.25 ATR)": f"±{band:.{atr_dec}f}" if band > 0 else "計算中",
+                "最新參考價": f"{price:,.{dec}f}" if price > 0 else "連線中",
+                "50 EMA 基準": f"{ema50:,.{dec}f}" if ema50 > 0 else "連線中",
                 "當前策略建議動作": action_sugg,
                 "時段開倉配額": sess_display,
                 "今日累計開倉": f"{cnt} 次"

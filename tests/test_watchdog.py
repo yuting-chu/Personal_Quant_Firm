@@ -24,10 +24,13 @@ BASE_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 if BASE_DIR not in sys.path:
     sys.path.insert(0, BASE_DIR)
 
+import subprocess
 from scripts.watchdog_ibgateway import (
     is_in_scheduled_grace_period,
     is_port_open,
     update_status_json,
+    get_launch_creationflags,
+    terminate_stale_ib_java_processes,
     BLOCKING_POPUP_TITLES,
     BLOCKING_POPUP_CLASSES,
     STATUS_JSON_PATH,
@@ -109,7 +112,8 @@ class TestIBGWatchdog(unittest.TestCase):
             java_running=True,
             consecutive_retries=0,
             cooldown_until=None,
-            last_dismissed_count=1
+            last_dismissed_count=1,
+            total_dismissed_popups=4
         )
         self.assertTrue(os.path.exists(STATUS_JSON_PATH))
         with open(STATUS_JSON_PATH, "r", encoding="utf-8") as f:
@@ -121,6 +125,30 @@ class TestIBGWatchdog(unittest.TestCase):
         self.assertEqual(data.get("consecutive_failures"), 0)
         self.assertFalse(data.get("is_in_lockout_cooldown"))
         self.assertEqual(data.get("last_dismissed_popups"), 1)
+        self.assertEqual(data.get("total_dismissed_popups"), 4)
+
+    def test_06_creationflags_no_winerror_87(self):
+        """回歸測試：驗證啟動旗標不可同時包含 CREATE_NEW_CONSOLE 與 DETACHED_PROCESS (防 WinError 87)"""
+        flags = get_launch_creationflags()
+        if os.name == "nt":
+            create_new_console = getattr(subprocess, "CREATE_NEW_CONSOLE", 0x00000010)
+            detached_process = getattr(subprocess, "DETACHED_PROCESS", 0x00000008)
+            self.assertFalse(
+                bool(flags & create_new_console) and bool(flags & detached_process),
+                "CREATE_NEW_CONSOLE 與 DETACHED_PROCESS 互斥，同時使用將觸發 WinError 87"
+            )
+            # 實際以該旗標呼叫輕量無害指令，驗證 Windows CreateProcess 接受此旗標
+            proc = subprocess.Popen(
+                ["cmd.exe", "/c", "exit", "0"],
+                creationflags=flags,
+                close_fds=True
+            )
+            self.assertEqual(proc.wait(timeout=5), 0)
+
+    def test_07_terminate_stale_java_dry_run(self):
+        """驗證殘留殭屍進程清理函式於 dry-run 模式安全回傳"""
+        res = terminate_stale_ib_java_processes([999991, 999992], dry_run=True)
+        self.assertEqual(res, [999991, 999992])
 
 
 if __name__ == "__main__":
