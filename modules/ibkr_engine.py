@@ -69,6 +69,8 @@ class IBKREngine:
         for cid in candidate_ids:
             try:
                 self.ib = IB()
+                # 防呆超時鎖：禁止 ib_insync 預設 0 秒無限期死等（避免 Error 1100 遠端斷線時交易進程卡死數小時）
+                self.ib.RequestTimeout = 20.0
                 self.ib.connect(self.host, self.port, clientId=cid, timeout=timeout)
                 if self.ib.isConnected():
                     self.client_id = cid

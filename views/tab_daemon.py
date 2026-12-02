@@ -195,6 +195,9 @@ def render(api_key: str = ""):
         wd_popups = wd_status.get("total_dismissed_popups", wd_status.get("last_dismissed_popups", 0))
         wd_grace = wd_status.get("in_scheduled_grace_period", False)
         wd_hb = wd_status.get("last_heartbeat", "無紀錄")
+        wd_daily_t = wd_status.get("daily_cold_restart_time", "13:15")
+        wd_restarts = wd_status.get("total_cold_restarts", 0)
+        wd_zombie = wd_status.get("zombie_reason", "")
 
         wd_c1, wd_c2 = st.columns([4.2, 1.0])
         with wd_c1:
@@ -202,17 +205,22 @@ def render(api_key: str = ""):
                 if wd_cooldown:
                     st.error(
                         f"🛡️ **Watchdog 外層守護 (PID `{wd_pid}`)**: 🛑 防鎖號冷卻中（剩餘 `{wd_cooldown_sec}s`）"
-                        f" ｜ Port 7497: `{'開啟' if wd_port_ok else '關閉'}` ｜ 累計攔截彈窗: `{wd_popups}` 次 ｜ 心跳: `{wd_hb}`"
+                        f" ｜ Port 7497: `{'開啟' if wd_port_ok else '關閉'}` ｜ 累計冷重啟: `{wd_restarts}` 次 ｜ 心跳: `{wd_hb}`"
                     )
                 elif wd_grace:
                     st.info(
                         f"🛡️ **Watchdog 外層守護 (PID `{wd_pid}`)**: ⏸️ 06:28–06:33 IBC 排程重啟靜默窗口"
-                        f" ｜ 累計攔截彈窗: `{wd_popups}` 次 ｜ 心跳: `{wd_hb}`"
+                        f" ｜ 平日定時刷新: `{wd_daily_t}` ｜ 心跳: `{wd_hb}`"
+                    )
+                elif wd_zombie:
+                    st.warning(
+                        f"🛡️ **Watchdog 外層守護 (PID `{wd_pid}`)**: 🧟 偵測異常自癒中（`{wd_zombie}`）"
+                        f" ｜ 累計冷重啟: `{wd_restarts}` 次 ｜ 心跳: `{wd_hb}`"
                     )
                 elif wd_port_ok:
                     st.success(
                         f"🛡️ **Watchdog 外層守護 (PID `{wd_pid}`)**: 🟢 正常運作 ｜ Port 7497: `監聽中`"
-                        f" ｜ 累計攔截彈窗: `{wd_popups}` 次 ｜ 心跳: `{wd_hb}`"
+                        f" ｜ 平日定時冷重啟: `{wd_daily_t}` ｜ 攔截彈窗: `{wd_popups}` ｜ 冷重啟: `{wd_restarts}` ｜ 心跳: `{wd_hb}`"
                     )
                 else:
                     st.warning(
@@ -220,14 +228,14 @@ def render(api_key: str = ""):
                         f" ｜ 連續重試: `{wd_status.get('consecutive_failures', 0)}/3` ｜ 心跳: `{wd_hb}`"
                     )
             else:
-                st.warning(f"🛡️ **Watchdog 外層守護**: ⚪ 離線（上次心跳: `{wd_hb}`）— 建議啟動以自動攔截 Issue #382 廣告彈窗與斷線自癒。")
+                st.warning(f"🛡️ **Watchdog 外層守護**: ⚪ 離線（上次心跳: `{wd_hb}`）— 建議啟動以啟用平日 13:15 定時刷新與假死自癒。")
 
         with wd_c2:
             if not wd_alive:
                 if st.button("🛡️ 啟動 Watchdog", use_container_width=True):
                     try:
                         proc = subprocess.Popen(
-                            [sys.executable, WATCHDOG_SCRIPT, "--port", "7497", "--interval", "10", "--tolerance", "45"],
+                            [sys.executable, WATCHDOG_SCRIPT, "--port", "7497", "--interval", "10", "--tolerance", "45", "--daily-restart", "13:15"],
                             cwd=PROJECT_ROOT,
                             creationflags=subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0
                         )

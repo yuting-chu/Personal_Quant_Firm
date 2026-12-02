@@ -25,12 +25,17 @@ if BASE_DIR not in sys.path:
     sys.path.insert(0, BASE_DIR)
 
 import subprocess
+import tempfile
 from scripts.watchdog_ibgateway import (
     is_in_scheduled_grace_period,
     is_port_open,
     update_status_json,
     get_launch_creationflags,
     terminate_stale_ib_java_processes,
+    parse_hhmm,
+    should_trigger_daily_cold_restart,
+    is_fatal_auth_dialog,
+    check_daemon_heartbeat_stale,
     BLOCKING_POPUP_TITLES,
     BLOCKING_POPUP_CLASSES,
     STATUS_JSON_PATH,
@@ -149,6 +154,90 @@ class TestIBGWatchdog(unittest.TestCase):
         """驗證殘留殭屍進程清理函式於 dry-run 模式安全回傳"""
         res = terminate_stale_ib_java_processes([999991, 999992], dry_run=True)
         self.assertEqual(res, [999991, 999992])
+
+    def test_08_daily_cold_restart_schedule_boundaries(self):
+        """驗證平日 13:15 定時冷重啟之時間窗口、週末過濾、防重複與近期重啟跳過邏輯"""
+        self.assertEqual(parse_hhmm("13:15"), (13, 15))
+        self.assertIsNone(parse_hhmm(""))
+        self.assertIsNone(parse_hhmm("25:99"))
+
+        # 平日 13:15:00 窗口內 -> 觸發
+        wed_1315 = datetime(2026, 12, 2, 13, 15, 0)
+        ok, reason = should_trigger_daily_cold_restart(wed_1315, "13:15", "")
+        self.assertTrue(ok)
+        self.assertEqual(reason, "scheduled_due")
+
+        # 窗口尾端 13:19:59 -> 仍觸發；13:20:00 與 13:14:59 -> 不觸發
+        self.assertTrue(should_trigger_daily_cold_restart(datetime(2026, 12, 2, 13, 19, 59), "13:15", "")[0])
+        self.assertEqual(should_trigger_daily_cold_restart(datetime(2026, 12, 2, 13, 14, 59), "13:15", ""), (False, "outside_window"))
+        self.assertEqual(should_trigger_daily_cold_restart(datetime(2026, 12, 2, 13, 20, 0), "13:15", ""), (False, "outside_window"))
+
+        # 今日已執行過 -> 不重複
+        self.assertEqual(should_trigger_daily_cold_restart(wed_1315, "13:15", "2026-12-02"), (False, "already_done_today"))
+
+        # 週末 (週六) -> 不觸發
+        sat_1315 = datetime(2026, 12, 5, 13, 15, 0)
+        self.assertEqual(should_trigger_daily_cold_restart(sat_1315, "13:15", ""), (False, "weekend"))
+
+        # 過去 20 分鐘內已冷重啟過 (例如 13:10 剛自癒過) -> 跳過避免震盪
+        recent = datetime(2026, 12, 2, 13, 10, 0)
+        self.assertEqual(should_trigger_daily_cold_restart(wed_1315, "13:15", "", last_cold_restart_at=recent), (False, "recently_restarted"))
+
+    def test_09_fatal_auth_dialog_detection(self):
+        """驗證致命認證死鎖對話框識別（區分認證死鎖與普通廣告/主視窗）"""
+        self.assertTrue(is_fatal_auth_dialog("SunAwtDialog", "Unrecognized Username or Password"))
+        self.assertTrue(is_fatal_auth_dialog("SunAwtDialog", "Log In"))
+        self.assertTrue(is_fatal_auth_dialog("SunAwtDialog", "Re-login is required"))
+        # Issue #382 廣告彈窗與主視窗不應誤判為認證死鎖
+        self.assertFalse(is_fatal_auth_dialog("SunAwtDialog", "Gateway"))
+        self.assertFalse(is_fatal_auth_dialog("SunAwtFrame", "IBKR Gateway"))
+        self.assertFalse(is_fatal_auth_dialog("SunAwtFrame", "Unrecognized Username or Password"))
+
+    def test_10_daemon_heartbeat_stale_detection(self):
+        """驗證 L7 AutoTrader 心跳凍結偵測與冷重啟寬限保護"""
+        now = datetime(2026, 12, 2, 13, 20, 0)
+        with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False, encoding="utf-8") as tf:
+            tmp_path = tf.name
+            json.dump({
+                "is_running": True,
+                "pid": os.getpid(),  # 當前測試進程必定存活
+                "last_heartbeat": (now - timedelta(seconds=240)).strftime("%Y-%m-%d %H:%M:%S")
+            }, tf)
+
+        try:
+            # 心跳凍結 240s >= 180s -> 判定假死
+            stale, reason = check_daemon_heartbeat_stale(now=now, status_path=tmp_path, stale_sec=180)
+            self.assertTrue(stale)
+            self.assertIn("240", reason)
+
+            # 若剛冷重啟完 30s 內 -> 給予寬限不重複觸發
+            stale_grace, _ = check_daemon_heartbeat_stale(
+                now=now, status_path=tmp_path, stale_sec=180, last_cold_restart_at=now - timedelta(seconds=30)
+            )
+            self.assertFalse(stale_grace)
+
+            # 改為健康心跳 (20s 前) -> 不誤判
+            with open(tmp_path, "w", encoding="utf-8") as f:
+                json.dump({
+                    "is_running": True,
+                    "pid": os.getpid(),
+                    "last_heartbeat": (now - timedelta(seconds=20)).strftime("%Y-%m-%d %H:%M:%S")
+                }, f)
+            stale_ok, _ = check_daemon_heartbeat_stale(now=now, status_path=tmp_path, stale_sec=180)
+            self.assertFalse(stale_ok)
+
+            # AutoTrader 主動停止 (is_running=False) -> 不誤判
+            with open(tmp_path, "w", encoding="utf-8") as f:
+                json.dump({
+                    "is_running": False,
+                    "pid": os.getpid(),
+                    "last_heartbeat": (now - timedelta(hours=5)).strftime("%Y-%m-%d %H:%M:%S")
+                }, f)
+            stale_stopped, _ = check_daemon_heartbeat_stale(now=now, status_path=tmp_path, stale_sec=180)
+            self.assertFalse(stale_stopped)
+        finally:
+            if os.path.exists(tmp_path):
+                os.remove(tmp_path)
 
 
 if __name__ == "__main__":

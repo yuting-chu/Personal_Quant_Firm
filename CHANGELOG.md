@@ -4,6 +4,27 @@
 
 ---
 
+## [1.22.0] - 2026-12-02
+
+### 🧟 里程碑：Watchdog v2 假活著死鎖自癒、平日 13:15 定時冷重啟與 IBKR API 請求超時鎖 (Zombie Self-Healing & Scheduled Cold Restart)
+
+#### 核心新增與架構升級 (Added & Enhanced)
+- **⏰ 平日每日 13:15 預防性冷重啟排程 (`scripts/watchdog_ibgateway.py` & `run_gateway_watchdog.bat`)**：
+  - 新增 `should_trigger_daily_cold_restart()` 與 CLI 參數 `--daily-restart HH:MM`（預設 `13:15` 台北時間，週一至週五執行，每日鎖定單次並具 20 分鐘防重啟震盪保護）。
+  - 主動終止舊 Gateway Java 進程並由 IBC 執行完整冷登入，不受內建 `AutoRestart` 被錯誤彈窗卡死之限制。
+- **🧟 假活著（Half-Dead Zombie）雙軌偵測與 30 秒自動冷重啟 (`scripts/watchdog_ibgateway.py`)**：
+  - 徹底解決「IBKR 遠端斷線（`Error 1100`）且彈出 `Unrecognized Username or Password` 鎖死，但本機 Port 7497 仍開著導致 Watchdog 誤報健康」之致命盲區。
+  - **視窗層偵測 (`is_fatal_auth_dialog`)**：偵測 `Unrecognized Username or Password`、`Log In`、`Re-login is required` 等認證死鎖對話框持續逾 30 秒，立即無視 Port 7497 狀態發動完整冷重啟（同時維持連續 3 次失敗即 15 分鐘防鎖號保護）。
+  - **應用層 L7 心跳交叉驗證 (`check_daemon_heartbeat_stale`)**：當 AutoTrader 進程存活但 `daemon_status.json` 心跳凍結逾 180 秒，主動判定遠端通道假死並觸發自癒。
+- **⏱️ IBKR Socket 請求超時防護鎖 (`modules/ibkr_engine.py`)**：
+  - 連線初始化強制設定 `self.ib.RequestTimeout = 20.0`（取代 `ib_insync` 預設 0 秒無限期等待），杜絕遠端斷線時交易主循環無限掛起。
+- **🖥️ 看板顯示平日定時冷重啟與自癒狀態 (`views/tab_daemon.py`)**：
+  - Watchdog 狀態列同步顯示平日定時刷新時間（`13:15`）、累計冷重啟次數與假死異常狀態。
+- **🧪 擴充單元測試套件 (`tests/test_watchdog.py`)**：
+  - 新增定時冷重啟窗口、認證死鎖視窗與 L7 心跳停滯共 3 組回歸測試，全專案 29 項單元測試 100% 通過。
+
+---
+
 ## [1.21.1] - 2026-12-02
 
 ### 🔧 實盤日誌缺陷快速熱修與可觀測性補完 (Production Hotfix & Watchdog Dashboard)
