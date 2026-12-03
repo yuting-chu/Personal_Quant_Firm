@@ -4,6 +4,20 @@
 
 ---
 
+## [1.22.1] - 2026-12-03
+
+### 🪟 修復 Watchdog 背景啟動 IB Gateway 時視窗開在隱藏虛擬桌面問題 (Interactive Desktop Projection)
+
+#### 修復與優化 (Fixed & Enhanced)
+- **🖥️ 顯式投射 IB Gateway 至使用者主桌面 `WinSta0\Default` (`scripts/watchdog_ibgateway.py`)**：
+  - 新增 `spawn_on_interactive_desktop()`，改採 Win32 `CreateProcessW` 並將 `STARTUPINFOW.lpDesktop` 鎖定為 `WinSta0\Default`。
+  - 徹底解決 Watchdog 執行於背景虛擬桌面（如 CLI 終端機沙盒桌面）時，雖成功於 `13:15` 自動登入與連線交易、但 IB Gateway 視窗未顯示在使用者工作列之困擾。
+  - 優化排程冷重啟時的進程清理日誌文字，明確區分定時維護與異常假死。
+- **🧪 新增回歸測試 (`tests/test_watchdog.py`)**：
+  - 新增 `test_11_spawn_on_interactive_desktop` 驗證主桌面進程投射，全套 30 項單元測試 100% 通過。
+
+---
+
 ## [1.22.0] - 2026-12-02
 
 ### 🧟 里程碑：Watchdog v2 假活著死鎖自癒、平日 13:15 定時冷重啟與 IBKR API 請求超時鎖 (Zombie Self-Healing & Scheduled Cold Restart)

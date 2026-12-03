@@ -161,16 +161,20 @@ def get_ib_java_pids() -> list[int]:
     return pids
 
 
-def terminate_stale_ib_java_processes(pids: list[int], dry_run: bool = False) -> list[int]:
-    """清理無回應或停滯於登出畫面的殘留 IB Gateway Java 進程，避免重啟雙開衝突"""
+def terminate_stale_ib_java_processes(
+    pids: list[int],
+    dry_run: bool = False,
+    reason: str = "Port 未開啟或進程假死"
+) -> list[int]:
+    """清理無回應、假死或排程刷新中的 IB Gateway Java 進程，避免重啟雙開衝突"""
     terminated = []
     for pid in pids:
         if dry_run:
-            logger.info(f"🔍 [Dry-Run] 模擬終止殘留 IB Gateway Java 進程 PID={pid}")
+            logger.info(f"🔍 [Dry-Run] 模擬終止 IB Gateway Java 進程 PID={pid} ({reason})")
             terminated.append(pid)
             continue
         try:
-            logger.warning(f"🧹 [清理殘留] Port 未開啟且進程停滯，正在終止殘留 IB Gateway 進程 PID={pid}...")
+            logger.warning(f"🧹 [清理進程] {reason}，正在終止 IB Gateway 進程 PID={pid}...")
             subprocess.run(
                 ["taskkill", "/F", "/PID", str(pid)],
                 capture_output=True,
@@ -179,7 +183,7 @@ def terminate_stale_ib_java_processes(pids: list[int], dry_run: bool = False) ->
             )
             terminated.append(pid)
         except Exception as e:
-            logger.warning(f"⚠️ 終止殘留進程 PID={pid} 失敗: {e}")
+            logger.warning(f"⚠️ 終止進程 PID={pid} 失敗: {e}")
     return terminated
 
 
@@ -392,6 +396,41 @@ def find_and_dismiss_blocking_dialogs(dry_run: bool = False) -> list[dict]:
 # ==========================================
 # IB Gateway 啟動器 (Launcher)
 # ==========================================
+INTERACTIVE_DESKTOP = "WinSta0\\Default"
+
+
+class _STARTUPINFOW(ctypes.Structure):
+    _fields_ = [
+        ("cb", wintypes.DWORD),
+        ("lpReserved", wintypes.LPWSTR),
+        ("lpDesktop", wintypes.LPWSTR),
+        ("lpTitle", wintypes.LPWSTR),
+        ("dwX", wintypes.DWORD),
+        ("dwY", wintypes.DWORD),
+        ("dwXSize", wintypes.DWORD),
+        ("dwYSize", wintypes.DWORD),
+        ("dwXCountChars", wintypes.DWORD),
+        ("dwYCountChars", wintypes.DWORD),
+        ("dwFillAttribute", wintypes.DWORD),
+        ("dwFlags", wintypes.DWORD),
+        ("wShowWindow", wintypes.WORD),
+        ("cbReserved2", wintypes.WORD),
+        ("lpReserved2", ctypes.POINTER(wintypes.BYTE)),
+        ("hStdInput", wintypes.HANDLE),
+        ("hStdOutput", wintypes.HANDLE),
+        ("hStdError", wintypes.HANDLE),
+    ]
+
+
+class _PROCESS_INFORMATION(ctypes.Structure):
+    _fields_ = [
+        ("hProcess", wintypes.HANDLE),
+        ("hThread", wintypes.HANDLE),
+        ("dwProcessId", wintypes.DWORD),
+        ("dwThreadId", wintypes.DWORD),
+    ]
+
+
 def get_launch_creationflags() -> int:
     """
     回傳 Windows 合法的 CreateProcess 旗標。
@@ -401,28 +440,85 @@ def get_launch_creationflags() -> int:
     return getattr(subprocess, "CREATE_NEW_CONSOLE", 0) if os.name == "nt" else 0
 
 
+def spawn_on_interactive_desktop(
+    cmd_line: str,
+    cwd: str | None = None,
+    desktop: str = INTERACTIVE_DESKTOP,
+    wait_timeout_ms: int = 0
+) -> int:
+    """
+    透過 Win32 CreateProcessW 並顯式指定 lpDesktop='WinSta0\\Default' 啟動子進程，
+    確保即使 Watchdog 執行於背景虛擬桌面 (如 CLI exebox 桌面)，
+    所啟動之 IB Gateway 視窗仍直接顯示於使用者主桌面工作列，不會隱形。
+    成功回傳新建進程 PID，失敗拋出 OSError。
+    """
+    if os.name != "nt":
+        proc = subprocess.Popen(cmd_line, shell=True, cwd=cwd, close_fds=True)
+        return proc.pid
+
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    si = _STARTUPINFOW()
+    si.cb = ctypes.sizeof(si)
+    si.lpDesktop = desktop
+    pi = _PROCESS_INFORMATION()
+
+    cmd_buf = ctypes.create_unicode_buffer(cmd_line)
+    flags = get_launch_creationflags()
+    ok = k32.CreateProcessW(
+        None,
+        cmd_buf,
+        None,
+        None,
+        False,
+        flags,
+        None,
+        cwd,
+        ctypes.byref(si),
+        ctypes.byref(pi)
+    )
+    if not ok:
+        err_code = ctypes.get_last_error()
+        raise ctypes.WinError(err_code)
+
+    pid = int(pi.dwProcessId)
+    try:
+        if wait_timeout_ms > 0:
+            k32.WaitForSingleObject(pi.hProcess, int(wait_timeout_ms))
+    finally:
+        k32.CloseHandle(pi.hProcess)
+        k32.CloseHandle(pi.hThread)
+    return pid
+
+
 def launch_ibgateway(dry_run: bool = False) -> bool:
-    """呼叫 C:\\IBC\\StartGateway.bat 啟動 IB Gateway 全自動登入"""
+    """呼叫 C:\\IBC\\StartGateway.bat 於使用者主桌面 (WinSta0\\Default) 啟動 IB Gateway 全自動登入"""
     if not os.path.exists(IBC_START_BAT_PATH):
         logger.error(f"❌ 找不到 IBC 啟動批次檔: {IBC_START_BAT_PATH}")
         return False
 
     if dry_run:
-        logger.info(f"🔍 [Dry-Run] 模擬呼叫 {IBC_START_BAT_PATH}")
+        logger.info(f"🔍 [Dry-Run] 模擬於 {INTERACTIVE_DESKTOP} 呼叫 {IBC_START_BAT_PATH}")
         return True
 
+    bat_dir = os.path.dirname(IBC_START_BAT_PATH)
     try:
-        logger.info(f"🚀 [啟動進程] 正在執行 {IBC_START_BAT_PATH}...")
-        subprocess.Popen(
-            ["cmd.exe", "/c", IBC_START_BAT_PATH],
-            cwd=os.path.dirname(IBC_START_BAT_PATH),
-            creationflags=get_launch_creationflags(),
-            close_fds=True
-        )
+        logger.info(f"🚀 [啟動進程] 正在使用者主桌面 ({INTERACTIVE_DESKTOP}) 執行 {IBC_START_BAT_PATH}...")
+        pid = spawn_on_interactive_desktop(f'cmd.exe /c "{IBC_START_BAT_PATH}"', cwd=bat_dir)
+        logger.info(f"✅ [啟動成功] IBC 啟動器已於主桌面建立 (PID: {pid})。")
         return True
     except Exception as e:
-        logger.error(f"❌ 啟動 IB Gateway 失敗: {e}")
-        return False
+        logger.warning(f"⚠️ 主桌面 CreateProcessW 啟動失敗 ({e})，改用標準 Popen 降級啟動...")
+        try:
+            subprocess.Popen(
+                ["cmd.exe", "/c", IBC_START_BAT_PATH],
+                cwd=bat_dir,
+                creationflags=get_launch_creationflags(),
+                close_fds=True
+            )
+            return True
+        except Exception as e2:
+            logger.error(f"❌ 啟動 IB Gateway 失敗: {e2}")
+            return False
 
 
 # ==========================================
@@ -546,7 +642,9 @@ def run_watchdog(
                 java_pids_now = get_ib_java_pids()
                 logger.info(f"⏰ [每日定時冷重啟] 抵達平日 {daily_restart_time} 預防性維護時點！正在清理舊進程 {java_pids_now} 並重新透過 IBC 登入...")
                 if java_pids_now:
-                    terminate_stale_ib_java_processes(java_pids_now, dry_run=dry_run)
+                    terminate_stale_ib_java_processes(
+                        java_pids_now, dry_run=dry_run, reason=f"抵達平日 {daily_restart_time} 定時冷重啟維護時點"
+                    )
                     if not dry_run:
                         time.sleep(3.0)
                 launch_ibgateway(dry_run=dry_run)

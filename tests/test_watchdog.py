@@ -31,11 +31,13 @@ from scripts.watchdog_ibgateway import (
     is_port_open,
     update_status_json,
     get_launch_creationflags,
+    spawn_on_interactive_desktop,
     terminate_stale_ib_java_processes,
     parse_hhmm,
     should_trigger_daily_cold_restart,
     is_fatal_auth_dialog,
     check_daemon_heartbeat_stale,
+    INTERACTIVE_DESKTOP,
     BLOCKING_POPUP_TITLES,
     BLOCKING_POPUP_CLASSES,
     STATUS_JSON_PATH,
@@ -238,6 +240,13 @@ class TestIBGWatchdog(unittest.TestCase):
         finally:
             if os.path.exists(tmp_path):
                 os.remove(tmp_path)
+
+    def test_11_spawn_on_interactive_desktop(self):
+        """驗證透過 Win32 CreateProcessW 投射至主桌面 WinSta0\\Default 可成功執行"""
+        self.assertEqual(INTERACTIVE_DESKTOP, "WinSta0\\Default")
+        pid = spawn_on_interactive_desktop("cmd.exe /c exit 0", wait_timeout_ms=3000)
+        self.assertIsInstance(pid, int)
+        self.assertGreater(pid, 0)
 
 
 if __name__ == "__main__":
