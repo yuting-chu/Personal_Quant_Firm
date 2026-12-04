@@ -164,9 +164,9 @@ ASSET_CONFIG = {
         "session_quotas": {"US_RTH": 3}
     },
     "/M6J": {
-        "yf": "6J=F", "dec": 7, "sec": "FUT", "qty": 1, "is_index": False,
+        "yf": "6J=F", "dec": 6, "sec": "FUT", "qty": 1, "is_index": False,
         "k1": 0.6, "k2": 1.8, "k3": 2.5, "min_sl": 0.000030, "default_price": 0.006275,
-        "name": "微型日圓期貨", "tick": 0.0000005, "multiplier": 1250000.0,
+        "name": "微型日圓期貨", "tick": 0.000001, "multiplier": 1250000.0,
         "q_min": 1, "q_max": 5, "lot_step": 1,
         "allowed_sessions": ["LONDON", "US_RTH"],
         "session_quotas": {"LONDON": 2, "US_RTH": 3}
@@ -239,11 +239,21 @@ recent_logs: List[str] = []
 
 def round_asset_atr(atr: float, dec: int) -> float:
     """
-    依標的報價小數位動態保留 ATR 精度（至少 5 位，微型日圓 /M6J 等極小報價保留 7 位），
+    依標的報價小數位動態保留 ATR 精度（至少 5 位，微型日圓 /M6J 等極小報價保留 6~7 位），
     徹底杜絕低價期貨 ATR 被四捨五入歸零 (0.0)。
     """
     precision = max(5, int(dec))
     return round(float(atr), precision)
+
+
+def round_price_to_tick(price: float, tick: float, dec: int) -> float:
+    """
+    依交易所合約最小跳動點 (Minimum Price Variation / minTick) 精確規整委託或停損價，
+    避免 CME/COMEX 退單 (Warning 110 / Error 135)，例如 /MBT (tick=5.0) 51389.9 -> 51390.0。
+    """
+    if tick <= 0:
+        return round(float(price), int(dec))
+    return round(round(float(price) / float(tick)) * float(tick), int(dec))
 
 
 def resolve_order_submission_time(
@@ -843,6 +853,7 @@ def run_daemon(interval_sec: int = 20, run_once: bool = False, port: int = 7497)
             # 當持倉浮盈達到目標 50% 時，自動將未成交之 Stop Loss 單平移至進場保本價 (+1.0 點 / +0.05 點)
             if is_connected and not circuit_breaker_active and sess_code_check != "WEEKEND_CLOSED":
                 try:
+                    engine.ib.reqMarketDataType(3)
                     positions = engine.ib.positions()
                     stop_orders_by_sym = {}
                     for ot in engine.ib.openTrades():
@@ -904,7 +915,7 @@ def run_daemon(interval_sec: int = 20, run_once: bool = False, port: int = 7497)
                         elif "MBT" in pos_sym:
                             target_50pct, be_buffer, dec = 750.0, 50.0, 1
                         elif any(k in pos_sym for k in ["M6J", "MJY", "6J"]):
-                            target_50pct, be_buffer, dec = 0.000050, 0.000010, 7
+                            target_50pct, be_buffer, dec = 0.000050, 0.000010, 6
                         elif any(k in pos_sym for k in ["M6E", "6E"]):
                             target_50pct, be_buffer, dec = 0.0025, 0.0005, 4
                         elif "JPY" in pos_sym:
@@ -917,7 +928,9 @@ def run_daemon(interval_sec: int = 20, run_once: bool = False, port: int = 7497)
                         is_long = pos.position > 0
                         gain = (curr_mkt - entry_price) if is_long else (entry_price - curr_mkt)
                         if gain >= target_50pct:
-                            target_sl = round(entry_price + be_buffer, dec) if is_long else round(entry_price - be_buffer, dec)
+                            tick_sz = float(cfg_match.get("tick", 0.01))
+                            raw_target_sl = (entry_price + be_buffer) if is_long else (entry_price - be_buffer)
+                            target_sl = round_price_to_tick(raw_target_sl, tick_sz, dec)
                             for st_trade in matching_stops:
                                 cur_aux = float(st_trade.order.auxPrice or 0.0)
                                 should_adjust = (cur_aux < target_sl) if is_long else (cur_aux > target_sl or cur_aux == 0.0)
@@ -1054,7 +1067,7 @@ def run_daemon(interval_sec: int = 20, run_once: bool = False, port: int = 7497)
                                     engine.ib.cancelOrder(ot.order)
                             safe_sleep(0.5, engine)
                             c_close = engine.make_contract(sym, cfg["sec"])
-                            close_order = MarketOrder("SELL", abs(curr_pos))
+                            close_order = MarketOrder("SELL", abs(curr_pos), tif="DAY")
                             engine.ib.placeOrder(c_close, close_order)
                             add_recent_log(f"✅ {sym} 多頭部位平倉單已送出 (Order ID {close_order.orderId})，淨敞口歸零。")
                             last_order_times[sym] = now
@@ -1078,7 +1091,7 @@ def run_daemon(interval_sec: int = 20, run_once: bool = False, port: int = 7497)
                                     engine.ib.cancelOrder(ot.order)
                             safe_sleep(0.5, engine)
                             c_close = engine.make_contract(sym, cfg["sec"])
-                            close_order = MarketOrder("BUY", abs(curr_pos))
+                            close_order = MarketOrder("BUY", abs(curr_pos), tif="DAY")
                             engine.ib.placeOrder(c_close, close_order)
                             add_recent_log(f"✅ {sym} 空頭部位平倉單已送出 (Order ID {close_order.orderId})，淨敞口歸零。")
                             last_order_times[sym] = now

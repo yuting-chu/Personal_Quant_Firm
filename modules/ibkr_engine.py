@@ -75,6 +75,11 @@ class IBKREngine:
                 if self.ib.isConnected():
                     self.client_id = cid
                     self._connected = True
+                    # 重連後立即宣告延遲/即時免費報價模式 (Type 3)，消除重連首輪 Error 354
+                    try:
+                        self.ib.reqMarketDataType(3)
+                    except Exception:
+                        pass
                     self._setup_event_handlers()
                     return True
             except Exception as e:
@@ -419,8 +424,9 @@ class IBKREngine:
                 "TLT": (0.01, 2),
                 "M6E": (0.0001, 4),
                 "6E": (0.0001, 4),
-                "M6J": (0.0000005, 7),
-                "MJY": (0.0000005, 7),
+                # 經 IBKR reqContractDetails 實測：CME 微型日圓 MJY minTick = 1e-06 (6 位小數)，6J 大日圓為 5e-07
+                "M6J": (0.000001, 6),
+                "MJY": (0.000001, 6),
                 "6J": (0.0000005, 7),
                 "USDJPY": (0.001, 3),
                 "EURUSD": (0.00005, 5)

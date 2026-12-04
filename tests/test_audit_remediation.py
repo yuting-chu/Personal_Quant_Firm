@@ -415,6 +415,23 @@ class TestProductionHotfixRegressions(unittest.TestCase):
         # 4. 已達最大撤單次數上限 (2 次) -> 停止重試
         self.assertFalse(can_manage_stale_order(own_trade, 401, {8021: 2}, max_attempts=2))
 
+    def test_m6j_min_tick_matches_cme_spec(self):
+        from scripts.daemon_auto_trader import ASSET_CONFIG, round_price_to_tick
+        # CME 微型日圓 MJY 官方 minTick = 1e-06 (6 位小數)，杜絕 0.0062345 觸發 Warning 110 / Error 135
+        self.assertEqual(ASSET_CONFIG["/M6J"]["tick"], 0.000001)
+        self.assertEqual(ASSET_CONFIG["/M6J"]["dec"], 6)
+        snapped = round_price_to_tick(0.0062345, 0.000001, 6)
+        self.assertAlmostEqual(snapped * 1_000_000, round(snapped * 1_000_000), places=6)
+
+    def test_breakeven_trailing_stop_tick_rounding(self):
+        from scripts.daemon_auto_trader import round_price_to_tick
+        # /MBT minTick = 5.0: 51389.9 必須規整為 51390.0，避免 CME 退單
+        self.assertEqual(round_price_to_tick(51389.9, 5.0, 1), 51390.0)
+        self.assertEqual(round_price_to_tick(51387.4, 5.0, 1), 51385.0)
+        # /MGC minTick = 0.10, /MES minTick = 0.25
+        self.assertEqual(round_price_to_tick(3750.34, 0.10, 2), 3750.3)
+        self.assertEqual(round_price_to_tick(7318.18, 0.25, 2), 7318.25)
+
 
 if __name__ == "__main__":
     unittest.main()

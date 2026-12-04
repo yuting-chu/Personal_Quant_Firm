@@ -4,6 +4,24 @@
 
 ---
 
+## [1.22.2] - 2026-12-04
+
+### 🎯 實盤委託合規熱修：CME 微型日圓跳動點校正、保本停損規整與重連報價防呆 (Execution Tick & Reconnect Compliance)
+
+#### 修復與優化 (Fixed & Enhanced)
+- **📏 修正 `/M6J` (`MJY`) CME 微型日圓期貨最小跳動點 (`scripts/daemon_auto_trader.py` & `modules/ibkr_engine.py`)**：
+  - 經實盤向 IBKR `reqContractDetails` 校驗確認 `MJY` 官方真實 `minTick = 1e-06`（6 位小數），修正原先誤套大日圓 `0.0000005`（7 位）導致 `0.0062345` 等尾數委託觸發 `Warning 110` 與子單 `Error 135` 全面作廢之實盤缺陷。
+- **🛡️ 保本追蹤停損價強制貼齊交易所跳動點 (`scripts/daemon_auto_trader.py`)**：
+  - 新增 `round_price_to_tick()` 並導入自適應保本追蹤停損計算，修正 `/MBT`（`minTick=5.0`）改單送出 `51389.9` 等非合法跳動點價位之問題（自動規整為 `51390.0`）。
+- **📡 重連成功自動宣告延遲報價模式 Type 3 (`modules/ibkr_engine.py` & `scripts/daemon_auto_trader.py`)**：
+  - 於 `IBKREngine.connect()` 成功後立即自動執行 `reqMarketDataType(3)`，並在保本追蹤停損區塊雙重防護，徹底消除 IB Gateway 重啟重連首輪連發 `Error 354`。
+- **⏱️ 淨部位沖銷市價單補上 `tif="DAY"` (`scripts/daemon_auto_trader.py`)**：
+  - 消除 TLT 與期貨平倉時觸發 `Error 10349: Order TIF was set to DAY based on order preset` 之噪音告警。
+- **🧪 擴充單元測試 (`tests/test_audit_remediation.py`)**：
+  - 新增 `/M6J` `minTick` 與 `/MBT` / `/MGC` / `/MES` 保本停損跳動點規整測試，全專案 32 項單元測試 100% 通過。
+
+---
+
 ## [1.22.1] - 2026-12-03
 
 ### 🪟 修復 Watchdog 背景啟動 IB Gateway 時視窗開在隱藏虛擬桌面問題 (Interactive Desktop Projection)
