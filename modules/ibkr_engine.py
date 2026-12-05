@@ -12,6 +12,9 @@ Personal Quant Firm | Interactive Brokers (IBKR) API 實盤/模擬交易引擎�
 5. 交易日誌自動入庫 SQLite (modules.database)
 """
 
+import sys
+import atexit
+import threading
 import logging
 import math
 from typing import Dict, Any, List, Optional
@@ -45,6 +48,7 @@ class IBKREngine:
         self.client_id = client_id
         self.ib: Optional[Any] = None
         self._connected = False
+        self._owner_thread_id: int = threading.get_ident()
         self._news_stream: List[Dict[str, Any]] = []
         self._news_sub_contract: Optional[Any] = None
         self._news_callback = None
@@ -75,6 +79,7 @@ class IBKREngine:
                 if self.ib.isConnected():
                     self.client_id = cid
                     self._connected = True
+                    self._owner_thread_id = threading.get_ident()
                     # 重連後立即宣告延遲/即時免費報價模式 (Type 3)，消除重連首輪 Error 354
                     try:
                         self.ib.reqMarketDataType(3)
@@ -251,8 +256,8 @@ class IBKREngine:
             return count
 
     def disconnect(self):
-        """中斷連線"""
-        if self.ib and self.ib.isConnected():
+        """中斷連線並徹底釋放底層 TCP Socket，避免殘留 FinWait1 殭屍連線"""
+        if self.ib is not None:
             try:
                 self.ib.disconnect()
             except Exception:
@@ -975,11 +980,62 @@ class IBKREngine:
             return {"success": False, "error": str(e)}
 
 
-# 單例快取實例
-_engine_instance: Optional[IBKREngine] = None
+# ==========================================
+# 進程級單例連線池 (跨 importlib.reload 保留，防 Socket 洩漏)
+# ==========================================
+if not hasattr(sys, "_pqf_ibkr_engine_registry"):
+    sys._pqf_ibkr_engine_registry = {}
+_ENGINE_REGISTRY: Dict[int, "IBKREngine"] = sys._pqf_ibkr_engine_registry
+_engine_instance: Optional[IBKREngine] = _ENGINE_REGISTRY.get(7497)
 
-def get_ibkr_engine(port: int = 7497, client_id: int = 10) -> IBKREngine:
+
+def _cleanup_all_ibkr_engines():
+    """進程結束時優雅關閉所有殘留 IBKR Socket，釋放 IB Gateway API Client 槽位"""
+    for _port, eng in list(_ENGINE_REGISTRY.items()):
+        try:
+            eng.disconnect()
+        except Exception:
+            pass
+    _ENGINE_REGISTRY.clear()
+
+
+if not getattr(sys, "_pqf_ibkr_atexit_registered", False):
+    atexit.register(_cleanup_all_ibkr_engines)
+    sys._pqf_ibkr_atexit_registered = True
+
+
+def get_ibkr_engine(port: int = 7497, client_id: int = 10, force_new: bool = False) -> IBKREngine:
+    """
+    取得同進程共享之 IBKREngine 連線單例（按 port 複用）：
+    1. 同進程、同執行緒若對該 port 已有活躍連線且未指定 force_new，直接複用現有連線，
+       徹底根除子模組 (如 450/460/470) 各自開啟新 Client 或覆蓋舊連線造成之 Socket 洩漏。
+    2. 跨 importlib.reload(modules.ibkr_engine) 仍維持同一個連線註冊表，杜絕 Streamlit 重刷洩漏。
+    3. 若舊連線已斷線、換執行緒或 force_new=True，必先安全 disconnect() 舊實例再新建。
+    """
     global _engine_instance
-    if _engine_instance is None or _engine_instance.port != port or _engine_instance.client_id != client_id or not _engine_instance.is_connected():
-        _engine_instance = IBKREngine(port=port, client_id=client_id)
-    return _engine_instance
+    cur_tid = threading.get_ident()
+    existing = _ENGINE_REGISTRY.get(port)
+
+    if existing is not None and not force_new:
+        owner_tid = getattr(existing, "_owner_thread_id", cur_tid)
+        if existing.is_connected() and owner_tid == cur_tid:
+            _engine_instance = existing
+            return existing
+        # 舊實例已斷線或屬於不同執行緒 -> 先徹底釋放舊 Socket，避免孤兒 Client 佔用槽位
+        try:
+            existing.disconnect()
+        except Exception:
+            pass
+
+    if existing is not None and force_new:
+        try:
+            existing.disconnect()
+        except Exception:
+            pass
+
+    # 若沿用既有連線池但因斷線/跨執行緒重建，保留原本主 client_id (非 force_new 時)，防止 ID 飄移
+    target_cid = existing.client_id if (existing is not None and not force_new) else client_id
+    new_engine = IBKREngine(port=port, client_id=target_cid)
+    _ENGINE_REGISTRY[port] = new_engine
+    _engine_instance = new_engine
+    return new_engine

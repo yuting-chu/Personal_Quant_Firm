@@ -432,6 +432,56 @@ class TestProductionHotfixRegressions(unittest.TestCase):
         self.assertEqual(round_price_to_tick(3750.34, 0.10, 2), 3750.3)
         self.assertEqual(round_price_to_tick(7318.18, 0.25, 2), 7318.25)
 
+    def test_ibkr_engine_singleton_reuse_and_reload_no_socket_leak(self):
+        """驗證進程內單例連線複用、跨 importlib.reload 不洩漏舊 Socket，且強制重建必先 disconnect"""
+        import importlib
+        import modules.ibkr_engine as ib_mod
+
+        # 使用獨立虛擬測試 port 避免干擾其他測試狀態
+        test_port = 17497
+        ib_mod._ENGINE_REGISTRY.pop(test_port, None)
+
+        class _FakeIB:
+            def __init__(self):
+                self.connected = True
+                self.disconnect_calls = 0
+
+            def isConnected(self):
+                return self.connected
+
+            def disconnect(self):
+                self.disconnect_calls += 1
+                self.connected = False
+
+        try:
+            eng_main = ib_mod.get_ibkr_engine(port=test_port, client_id=401)
+            fake_ib = _FakeIB()
+            eng_main.ib = fake_ib
+            eng_main._connected = True
+
+            # 1. 同進程子模組要求不同 client_id (450 / 460 / 470) 必須直接複用既有活躍連線，絕不開新 Socket
+            eng_vix = ib_mod.get_ibkr_engine(port=test_port, client_id=450)
+            eng_news = ib_mod.get_ibkr_engine(port=test_port, client_id=460)
+            self.assertIs(eng_vix, eng_main)
+            self.assertIs(eng_news, eng_main)
+            self.assertEqual(fake_ib.disconnect_calls, 0)
+
+            # 2. 模擬 Streamlit 每次 rerun 執行 importlib.reload(modules.ibkr_engine)：必須仍複用原活躍連線
+            importlib.reload(ib_mod)
+            eng_after_reload = ib_mod.get_ibkr_engine(port=test_port, client_id=10)
+            self.assertIs(eng_after_reload, eng_main)
+            self.assertEqual(fake_ib.disconnect_calls, 0)
+
+            # 3. 模擬換執行緒 (例如 Streamlit 新分頁)：必先安全 disconnect 舊實例，防止孤兒 Client 洩漏
+            eng_main._owner_thread_id = -999999
+            eng_new_thread = ib_mod.get_ibkr_engine(port=test_port, client_id=470)
+            self.assertIsNot(eng_new_thread, eng_main)
+            self.assertEqual(fake_ib.disconnect_calls, 1)
+            # 應沿用原主 client_id (401) 防止 ID 飄移
+            self.assertEqual(eng_new_thread.client_id, 401)
+        finally:
+            ib_mod._ENGINE_REGISTRY.pop(test_port, None)
+
 
 if __name__ == "__main__":
     unittest.main()

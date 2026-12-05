@@ -4,6 +4,20 @@
 
 ---
 
+## [1.22.3] - 2026-12-05
+
+### 🔌 修復 IBKR API Client 連線洩漏與 Streamlit 熱重載孤兒 Socket 問題 (Singleton Connection Pool & Reload Safety)
+
+#### 修復與優化 (Fixed & Enhanced)
+- **♻️ 進程級單例連線複用與跨重載保護 (`modules/ibkr_engine.py`)**：
+  - 將 `_engine_instance` 升級為掛載於 `sys._pqf_ibkr_engine_registry` 的進程級連線註冊表（按 `port` 複用），徹底解決 `app.py` 執行 `importlib.reload(modules.ibkr_engine)` 時清空單例並遺留孤兒連線之問題。
+  - 同進程、同執行緒中各子模組（如情緒矩陣 `450`、新聞模組 `460`、宏觀分頁 `470`）直接複用既有活躍主連線（如 AutoTrader `401` 或 Streamlit `10`），不再重複開啟多個 API Client。
+  - 新增執行緒歸屬檢查 (`_owner_thread_id`)、`disconnect()` 無條件底層清理與 `atexit` 進程退出自動釋放機制：換執行緒、斷線重建或 `force_new=True` 前必定先安全關閉舊 Socket，消除 `FinWait1` 殭屍連線與 `Error 326` 隨機 ID 膨脹。
+- **🧪 新增回歸測試 (`tests/test_audit_remediation.py`)**：
+  - 新增 `test_ibkr_engine_singleton_reuse_and_reload_no_socket_leak` 驗證跨子模組複用、`importlib.reload` 保活與跨執行緒安全釋放，全套 33 項單元測試 100% 通過。
+
+---
+
 ## [1.22.2] - 2026-12-04
 
 ### 🎯 實盤委託合規熱修：CME 微型日圓跳動點校正、保本停損規整與重連報價防呆 (Execution Tick & Reconnect Compliance)
