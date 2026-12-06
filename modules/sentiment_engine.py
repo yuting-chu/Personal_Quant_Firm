@@ -18,9 +18,10 @@ Personal Quant Firm | 全域宏觀情緒結構化量化引擎 (Sentiment Engine)
 import os
 import json
 import re
+import hashlib
 import logging
-from datetime import datetime
-from typing import Dict, Any, List
+from datetime import datetime, timedelta
+from typing import Dict, Any, List, Optional
 
 from modules.time_utils import get_taipei_timestamp
 from modules.news_fetcher import fetch_yahoo_finance_news
@@ -32,6 +33,28 @@ logger = logging.getLogger("SentimentEngine")
 # 自建模型 / 外部平台插拔配置開關 (使用者未來可啟用)
 USE_CUSTOM_MODEL = False
 CUSTOM_MODEL_URL = os.getenv("CUSTOM_SENTIMENT_MODEL_URL", "http://127.0.0.1:8000/api/v1/sentiment")
+
+# Gemini 配額保護狀態：新聞標題雜湊快取 (避免對同一批新聞重複耗費 API 額度) 與 429 退避冷卻
+_GEMINI_NEWS_CACHE: Dict[str, Any] = {"hash": "", "result": None, "cached_at": None}
+_GEMINI_QUOTA_COOLDOWN_UNTIL: Optional[datetime] = None
+GEMINI_CACHE_TTL_SECONDS = 10800       # 相同新聞標題最多複用 3 小時
+GEMINI_429_COOLDOWN_SECONDS = 7200     # 觸發 429 Quota 退避 2 小時，避免反覆撞牆
+
+
+def compute_news_headlines_hash(news_items: List[Dict[str, Any]]) -> str:
+    """對前 8 則新聞標題計算穩定雜湊值，新聞未更新時直接複用前次 Gemini 語意分析結果"""
+    titles = [str(it.get("title", "")).strip() for it in (news_items or [])[:8]]
+    joined = "|".join(titles)
+    return hashlib.sha256(joined.encode("utf-8")).hexdigest()
+
+
+def reset_gemini_quota_state():
+    """重設快取與 429 退避狀態 (主要供單元測試使用)"""
+    global _GEMINI_QUOTA_COOLDOWN_UNTIL
+    _GEMINI_NEWS_CACHE["hash"] = ""
+    _GEMINI_NEWS_CACHE["result"] = None
+    _GEMINI_NEWS_CACHE["cached_at"] = None
+    _GEMINI_QUOTA_COOLDOWN_UNTIL = None
 
 # 金融詞典啟發式備援 (當 AI 無法調用時使用)
 BULLISH_KEYWORDS = ["surge", "jump", "record", "gain", "rally", "growth", "cut", "stimulus", "profit", "soar", "upgrade", "beat", "positive", "strong"]
@@ -158,13 +181,46 @@ def get_market_sentiment(api_key: str = None, persist_report: bool = True) -> Di
     if not isinstance(news_items, list):
         news_items = []
 
-    # 2. 判斷是否有 API Key
+    # 2. 判斷是否有 API Key，並檢查 429 配額退避與新聞標題快取
+    global _GEMINI_QUOTA_COOLDOWN_UNTIL
     effective_api_key = api_key or os.getenv("GEMINI_API_KEY", "")
+    fallback_reason = ""
+    now_dt = datetime.now()
 
-    # 3. 嘗試 AI 結構化推理
+    # 3. 嘗試 AI 結構化推理 (先檢查標題快取與 429 退避)
     if effective_api_key and len(news_items) > 0:
-        news_context = "\n".join([f"- {it.get('title', '')} ({it.get('date', '')})" for it in news_items[:8]])
-        prompt = f"""
+        news_hash = compute_news_headlines_hash(news_items)
+        cached_at = _GEMINI_NEWS_CACHE.get("cached_at")
+        cached_res = _GEMINI_NEWS_CACHE.get("result")
+        if (
+            cached_res is not None
+            and _GEMINI_NEWS_CACHE.get("hash") == news_hash
+            and cached_at is not None
+            and (now_dt - cached_at).total_seconds() < GEMINI_CACHE_TTL_SECONDS
+        ):
+            parsed = dict(cached_res)
+            parsed["timestamp"] = get_taipei_timestamp()
+            parsed["model_source"] = "Gemini-3.6-Flash-Ensemble-v1 (Headline-Cached)"
+            try:
+                from modules.market_sentiment_matrix import compute_dynamic_risk_multiplier
+                dyn = compute_dynamic_risk_multiplier(news_sentiment=parsed, persist=persist_report)
+                parsed["risk_multiplier"] = dyn["k_risk"]
+                parsed["market_implied_score"] = dyn["s_implied"]
+                parsed["implied_regime"] = dyn["regime_label"]
+                parsed["matrix_details"] = dyn["matrix_details"]
+                parsed["risk_reasons"] = dyn["reasons"]
+            except Exception as me:
+                logger.warning(f"市場隱含矩陣整合異常: {me}")
+            logger.info("♻️ 新聞標題未變動，複用 Gemini 語意快取並僅重算即時市場隱含矩陣，零 API 額度消耗。")
+            return parsed
+
+        if _GEMINI_QUOTA_COOLDOWN_UNTIL and now_dt < _GEMINI_QUOTA_COOLDOWN_UNTIL:
+            remain_min = int((_GEMINI_QUOTA_COOLDOWN_UNTIL - now_dt).total_seconds() // 60)
+            fallback_reason = f"GEMINI_429_COOLDOWN (尚餘 {remain_min} 分鐘)"
+            logger.info(f"⏳ Gemini 處於 429 配額退避冷卻期 (尚餘 {remain_min} 分鐘)，直接採用詞典啟發式備援。")
+        else:
+            news_context = "\n".join([f"- {it.get('title', '')} ({it.get('date', '')})" for it in news_items[:8]])
+            prompt = f"""
 你是一位機構級計量經濟學家與宏觀對沖基金首席情緒分析師。
 請根據以下最新全球即時財經外電新聞，以嚴謹客觀的態度評估當前跨資產市場的「宏觀情緒得分」與「突發系統性風險」：
 
@@ -188,54 +244,74 @@ def get_market_sentiment(api_key: str = None, persist_report: bool = True) -> Di
   "execution_recommendation": <string, 給交易系統的一句話具體風控操作指示>
 }}
 """
-        try:
-            raw_text = generate_content_with_fallback(effective_api_key, prompt, timeout=20)
-            # 提取 JSON 區塊
-            match = re.search(r"\{.*\}", raw_text, re.DOTALL)
-            if match:
-                parsed = json.loads(match.group(0))
-                parsed["timestamp"] = get_taipei_timestamp()
-                parsed["model_source"] = "Gemini-3.6-Flash-Ensemble-v1"
+            try:
+                raw_text = generate_content_with_fallback(effective_api_key, prompt, timeout=20)
+                # 提取 JSON 區塊
+                match = re.search(r"\{.*\}", raw_text, re.DOTALL)
+                if match:
+                    parsed = json.loads(match.group(0))
+                    parsed["timestamp"] = get_taipei_timestamp()
+                    parsed["model_source"] = "Gemini-3.6-Flash-Ensemble-v1"
+                    # 更新標題雜湊快取並解除 429 退避
+                    _GEMINI_NEWS_CACHE["hash"] = news_hash
+                    _GEMINI_NEWS_CACHE["result"] = dict(parsed)
+                    _GEMINI_NEWS_CACHE["cached_at"] = now_dt
+                    _GEMINI_QUOTA_COOLDOWN_UNTIL = None
 
-                # 整合市場真實資本定價矩陣 (Dual-Pillar 核心)
-                try:
-                    from modules.market_sentiment_matrix import compute_dynamic_risk_multiplier
-                    dyn = compute_dynamic_risk_multiplier(news_sentiment=parsed, persist=persist_report)
-                    parsed["risk_multiplier"] = dyn["k_risk"]
-                    parsed["market_implied_score"] = dyn["s_implied"]
-                    parsed["implied_regime"] = dyn["regime_label"]
-                    parsed["matrix_details"] = dyn["matrix_details"]
-                    parsed["risk_reasons"] = dyn["reasons"]
-                except Exception as me:
-                    logger.warning(f"市場隱含矩陣整合異常: {me}")
-                
-                # 自動持久化至 SQLite 研報庫
-                if persist_report:
+                    # 整合市場真實資本定價矩陣 (Dual-Pillar 核心)
                     try:
-                        reasons_str = "\n".join([f"- {r}" for r in parsed.get("risk_reasons", [])])
-                        content_md = f"### 宏觀即時情緒評估報告 (Dual-Pillar 雙柱模型)\n\n" \
-                                     f"- **新聞情緒得分**: `{parsed.get('sentiment_score')}` ({parsed.get('regime_label')})\n" \
-                                     f"- **市場隱含得分**: `{parsed.get('market_implied_score')}` ({parsed.get('implied_regime')})\n" \
-                                     f"- **最終部位乘數 (k_risk)**: `{parsed.get('risk_multiplier')}x` | **黑天鵝旗標**: `{parsed.get('volatility_shock_flag')}`\n\n" \
-                                     f"#### 風控調節依據\n{reasons_str}\n\n" \
-                                     f"#### 核心驅動外電\n" + "\n".join([f"- {d}" for d in parsed.get("key_drivers", [])]) + \
-                                     f"\n\n**執行建議**：{parsed.get('execution_recommendation')}"
-                        save_macro_report(
-                            report_type="即時新聞情緒量化簡報",
-                            title=f"全域情緒指數: {parsed.get('sentiment_score'):+.2f} | k_risk: {parsed.get('risk_multiplier')}x",
-                            summary=parsed.get("execution_recommendation", ""),
-                            content_markdown=content_md,
-                            metrics_snapshot=json.dumps(parsed, ensure_ascii=False)
-                        )
-                    except Exception as db_err:
-                        logger.warning(f"儲存情緒報告至資料庫失敗: {db_err}")
+                        from modules.market_sentiment_matrix import compute_dynamic_risk_multiplier
+                        dyn = compute_dynamic_risk_multiplier(news_sentiment=parsed, persist=persist_report)
+                        parsed["risk_multiplier"] = dyn["k_risk"]
+                        parsed["market_implied_score"] = dyn["s_implied"]
+                        parsed["implied_regime"] = dyn["regime_label"]
+                        parsed["matrix_details"] = dyn["matrix_details"]
+                        parsed["risk_reasons"] = dyn["reasons"]
+                    except Exception as me:
+                        logger.warning(f"市場隱含矩陣整合異常: {me}")
+                    
+                    # 自動持久化至 SQLite 研報庫
+                    if persist_report:
+                        try:
+                            reasons_str = "\n".join([f"- {r}" for r in parsed.get("risk_reasons", [])])
+                            content_md = f"### 宏觀即時情緒評估報告 (Dual-Pillar 雙柱模型)\n\n" \
+                                         f"- **新聞情緒得分**: `{parsed.get('sentiment_score')}` ({parsed.get('regime_label')})\n" \
+                                         f"- **市場隱含得分**: `{parsed.get('market_implied_score')}` ({parsed.get('implied_regime')})\n" \
+                                         f"- **最終部位乘數 (k_risk)**: `{parsed.get('risk_multiplier')}x` | **黑天鵝旗標**: `{parsed.get('volatility_shock_flag')}`\n\n" \
+                                         f"#### 風控調節依據\n{reasons_str}\n\n" \
+                                         f"#### 核心驅動外電\n" + "\n".join([f"- {d}" for d in parsed.get("key_drivers", [])]) + \
+                                         f"\n\n**執行建議**：{parsed.get('execution_recommendation')}"
+                            save_macro_report(
+                                report_type="即時新聞情緒量化簡報",
+                                title=f"全域情緒指數: {parsed.get('sentiment_score'):+.2f} | k_risk: {parsed.get('risk_multiplier')}x",
+                                summary=parsed.get("execution_recommendation", ""),
+                                content_markdown=content_md,
+                                metrics_snapshot=json.dumps(parsed, ensure_ascii=False)
+                            )
+                        except Exception as db_err:
+                            logger.warning(f"儲存情緒報告至資料庫失敗: {db_err}")
 
-                return parsed
-        except Exception as e:
-            logger.warning(f"Gemini 情緒推理異常，自動降級至詞典啟發式備援: {e}")
+                    return parsed
+                else:
+                    fallback_reason = "GEMINI_INVALID_JSON"
+            except Exception as e:
+                err_str = str(e)
+                if any(tok in err_str for tok in ("429", "RESOURCE_EXHAUSTED", "quota", "Quota")):
+                    _GEMINI_QUOTA_COOLDOWN_UNTIL = now_dt + timedelta(seconds=GEMINI_429_COOLDOWN_SECONDS)
+                    fallback_reason = "GEMINI_429_QUOTA_EXCEEDED"
+                    logger.warning(
+                        f"Gemini 觸發 429 配額上限，啟動 {GEMINI_429_COOLDOWN_SECONDS // 60} 分鐘退避冷卻並降級至詞典啟發式備援: {e}"
+                    )
+                else:
+                    fallback_reason = f"GEMINI_ERROR: {err_str[:120]}"
+                    logger.warning(f"Gemini 情緒推理異常，自動降級至詞典啟發式備援: {e}")
+    else:
+        fallback_reason = "NO_API_KEY" if not effective_api_key else "NO_NEWS_ITEMS"
 
     # 4. 降級備援
     fallback_res = _heuristic_sentiment_analysis(news_items)
+    if fallback_reason:
+        fallback_res["fallback_reason"] = fallback_reason
     try:
         from modules.market_sentiment_matrix import compute_dynamic_risk_multiplier
         dyn = compute_dynamic_risk_multiplier(news_sentiment=fallback_res, persist=persist_report)
@@ -254,7 +330,15 @@ def get_market_sentiment(api_key: str = None, persist_report: bool = True) -> Di
                 report_type="即時新聞情緒量化簡報 (啟發式備援)",
                 title=f"全域情緒指數: {fallback_res.get('sentiment_score'):+.2f} | k_risk: {fallback_res.get('risk_multiplier')}x",
                 summary=fallback_res.get("execution_recommendation", ""),
-                content_markdown=f"### 宏觀情緒啟發式評估\n\n- 新聞得分: `{fallback_res.get('sentiment_score')}`\n- 隱含得分: `{fallback_res.get('market_implied_score')}`\n- 部位乘數: `{fallback_res.get('risk_multiplier')}x`\n\n#### 風控依據\n{reasons_str}\n\n#### 驅動外電\n" + "\n".join([f"- {d}" for d in fallback_res.get("key_drivers", [])]),
+                content_markdown=(
+                    f"### 宏觀情緒啟發式評估\n\n"
+                    f"- 新聞得分: `{fallback_res.get('sentiment_score')}`\n"
+                    f"- 隱含得分: `{fallback_res.get('market_implied_score')}`\n"
+                    f"- 部位乘數: `{fallback_res.get('risk_multiplier')}x`\n"
+                    f"- 降級原因: `{fallback_res.get('fallback_reason', 'UNKNOWN')}`\n\n"
+                    f"#### 風控依據\n{reasons_str}\n\n"
+                    f"#### 驅動外電\n" + "\n".join([f"- {d}" for d in fallback_res.get("key_drivers", [])])
+                ),
                 metrics_snapshot=json.dumps(fallback_res, ensure_ascii=False)
             )
         except Exception:

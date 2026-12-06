@@ -19,13 +19,110 @@ import logging
 import math
 from typing import Dict, Any, List, Optional
 import pandas as pd
-from datetime import datetime
+from datetime import datetime, timezone, timedelta
 
 try:
-    from ib_insync import IB, Stock, Future, ContFuture, Forex, MarketOrder, LimitOrder, Contract, Bond, Index, util
+    from ib_insync import IB, Stock, Future, ContFuture, Forex, MarketOrder, LimitOrder, StopOrder, Contract, Bond, Index, util
     HAS_IB_INSYNC = True
 except ImportError:
     HAS_IB_INSYNC = False
+
+TAIPEI_TZ = timezone(timedelta(hours=8))
+
+# 各商品交易所最小跳動點 (Minimum Price Variation / minTick) 與報價小數位
+CONTRACT_TICK_SPECS = {
+    "MBT": (5.0, 1),
+    "MES": (0.25, 2),
+    "MNQ": (0.25, 2),
+    "M2K": (0.10, 2),
+    "MGC": (0.10, 2),
+    "GC": (0.10, 2),
+    "MCL": (0.01, 2),
+    "CL": (0.01, 2),
+    "TLT": (0.01, 2),
+    "M6E": (0.0001, 4),
+    "6E": (0.0001, 4),
+    # 經 IBKR reqContractDetails 實測：CME 微型日圓 MJY minTick = 1e-06 (6 位小數)，6J 大日圓為 5e-07
+    "M6J": (0.000001, 6),
+    "MJY": (0.000001, 6),
+    "6J": (0.0000005, 7),
+    "USDJPY": (0.001, 3),
+    "EURUSD": (0.00005, 5),
+}
+
+
+def snap_price_to_contract_tick(symbol: str, price: float) -> float:
+    """依交易所 minTick 精確規整價格"""
+    sym_clean = str(symbol or "").replace("/", "").strip().upper()
+    tick, dec = CONTRACT_TICK_SPECS.get(sym_clean, (0.01, 2))
+    if tick <= 0:
+        return round(float(price), dec)
+    return round(round(float(price) / tick) * tick, dec)
+
+
+def configure_bracket_order_params(bracket: List[Any], sec_type: str) -> List[Any]:
+    """
+    配置括號單三聯件之 TIF 與盤外觸發 (outsideRth) 參數：
+    1. 母單 (Parent Limit, idx=0)：維持 tif='DAY'，當日未成交自動失效，避免隔日意外補進。
+       期貨母單設 outsideRth=True 以完整覆蓋 CME/COMEX 23 小時電子盤；現股維持 False。
+    2. 保護子單 (TakeProfit idx=1, StopLoss idx=2)：強制設 tif='GTC'，杜絕日結/跨日後停損過期裸倉！
+       期貨子單強制 outsideRth=True，根除歐盤/盤前停損卡死於 PreSubmitted (whyHeld='trigger')；
+       美股現股 (STK) 停損依法不可設 outsideRth=True，維持 False。
+    """
+    is_futures = str(sec_type or "").upper() in ("FUT", "CONTFUT")
+    for idx, o in enumerate(bracket):
+        if idx == 0:
+            o.tif = "DAY"
+            o.outsideRth = is_futures
+        else:
+            o.tif = "GTC"
+            o.outsideRth = is_futures
+    return bracket
+
+
+def resolve_execution_timestamp_taipei(
+    exec_time: Any,
+    now_tpe: Optional[datetime] = None,
+    is_live_callback: bool = False,
+    live_max_drift_seconds: int = 600
+) -> Optional[str]:
+    """
+    安全解析 IBKR execution.time 為台北時間 (UTC+8) 字串，並防護 ib_insync 即時回調 -8h 時區偏移 Bug：
+    - 歷史同步 (reqExecutions, is_live_callback=False)：IBKR 回傳準確 UTC，直接轉 UTC+8。
+    - 即時回調 (execDetailsEvent, is_live_callback=True)：IB Gateway 在 UTC+8 Windows 環境下，
+      即時回調常誤將時間減去 8 小時；若解析結果與當下真實台北時間偏差超過 10 分鐘，直接校正為當下台北時間，
+      確保美盤午後 (00:00~08:00 TST) 損益正確落入當日帳本與單日熔斷窗口。
+    """
+    ref_now = now_tpe or datetime.now(TAIPEI_TZ)
+    if ref_now.tzinfo is None:
+        ref_now = ref_now.replace(tzinfo=TAIPEI_TZ)
+    else:
+        ref_now = ref_now.astimezone(TAIPEI_TZ)
+
+    parsed_tpe: Optional[datetime] = None
+    if isinstance(exec_time, datetime):
+        if exec_time.tzinfo is not None:
+            parsed_tpe = exec_time.astimezone(TAIPEI_TZ)
+        else:
+            parsed_tpe = exec_time.replace(tzinfo=timezone.utc).astimezone(TAIPEI_TZ)
+    elif isinstance(exec_time, str) and exec_time.strip():
+        s = exec_time.strip()
+        for fmt in ("%Y-%m-%d %H:%M:%S", "%Y%m%d  %H:%M:%S", "%Y%m%d-%H:%M:%S"):
+            try:
+                parsed_tpe = datetime.strptime(s[:19], fmt).replace(tzinfo=TAIPEI_TZ)
+                break
+            except ValueError:
+                continue
+        if parsed_tpe is None:
+            return ref_now.strftime("%Y-%m-%d %H:%M:%S") if is_live_callback else s
+
+    if parsed_tpe is None:
+        return ref_now.strftime("%Y-%m-%d %H:%M:%S") if is_live_callback else None
+
+    if is_live_callback and abs((parsed_tpe - ref_now).total_seconds()) > live_max_drift_seconds:
+        return ref_now.strftime("%Y-%m-%d %H:%M:%S")
+
+    return parsed_tpe.strftime("%Y-%m-%d %H:%M:%S")
 
 try:
     from modules.database import insert_trade_log, save_tws_news_item, get_recent_tws_news
@@ -134,17 +231,11 @@ class IBKREngine:
             elif contract.secType == "CASH":
                 symbol = f"{symbol}{contract.currency}"
 
-            # 提取成交時間戳
-            fill_time_str = None
-            if hasattr(execution, "time") and execution.time:
-                from datetime import timezone, timedelta
-                if isinstance(execution.time, datetime):
-                    if execution.time.tzinfo:
-                        fill_time_str = execution.time.astimezone(timezone(timedelta(hours=8))).strftime("%Y-%m-%d %H:%M:%S")
-                    else:
-                        fill_time_str = execution.time.strftime("%Y-%m-%d %H:%M:%S")
-                elif isinstance(execution.time, str):
-                    fill_time_str = str(execution.time)
+            # 提取成交時間戳 (防護 ib_insync 即時回調 -8h 時區偏移 Bug)
+            fill_time_str = resolve_execution_timestamp_taipei(
+                getattr(execution, "time", None),
+                is_live_callback=True
+            )
 
             comm_val = float(comm_report.commission) if (comm_report and comm_report.commission is not None) else 0.0
             pnl_val = float(comm_report.realizedPNL) if (comm_report and comm_report.realizedPNL is not None) else 0.0
@@ -220,16 +311,10 @@ class IBKREngine:
                 elif contract.secType == "CASH":
                     symbol = f"{symbol}{contract.currency}"
 
-                fill_time_str = None
-                if hasattr(execution, "time") and execution.time:
-                    from datetime import timezone, timedelta
-                    if isinstance(execution.time, datetime):
-                        if execution.time.tzinfo:
-                            fill_time_str = execution.time.astimezone(timezone(timedelta(hours=8))).strftime("%Y-%m-%d %H:%M:%S")
-                        else:
-                            fill_time_str = execution.time.strftime("%Y-%m-%d %H:%M:%S")
-                    elif isinstance(execution.time, str):
-                        fill_time_str = str(execution.time)
+                fill_time_str = resolve_execution_timestamp_taipei(
+                    getattr(execution, "time", None),
+                    is_live_callback=False
+                )
 
                 comm_val = float(comm_report.commission) if (comm_report and comm_report.commission is not None) else 0.0
                 pnl_val = float(comm_report.realizedPNL) if (comm_report and comm_report.realizedPNL is not None) else 0.0
@@ -414,38 +499,10 @@ class IBKREngine:
         try:
             contract = self.make_contract(symbol, sec_type)
             action_clean = action.upper().strip()
-            sym_clean = symbol.replace("/", "").strip().upper()
 
-            # 依交易所合約微觀結構設定最小跳動點 (Minimum Tick Size) 與報價精度
-            TICK_SPECS = {
-                "MBT": (5.0, 1),
-                "MES": (0.25, 2),
-                "MNQ": (0.25, 2),
-                "M2K": (0.10, 2),
-                "MGC": (0.10, 2),
-                "GC": (0.10, 2),
-                "MCL": (0.01, 2),
-                "CL": (0.01, 2),
-                "TLT": (0.01, 2),
-                "M6E": (0.0001, 4),
-                "6E": (0.0001, 4),
-                # 經 IBKR reqContractDetails 實測：CME 微型日圓 MJY minTick = 1e-06 (6 位小數)，6J 大日圓為 5e-07
-                "M6J": (0.000001, 6),
-                "MJY": (0.000001, 6),
-                "6J": (0.0000005, 7),
-                "USDJPY": (0.001, 3),
-                "EURUSD": (0.00005, 5)
-            }
-            tick, dec = TICK_SPECS.get(sym_clean, (0.01, 2))
-
-            def _to_tick(p: float) -> float:
-                if tick <= 0:
-                    return round(p, dec)
-                return round(round(p / tick) * tick, dec)
-
-            entry_p = _to_tick(entry_price)
-            tp_p = _to_tick(take_profit_price)
-            sl_p = _to_tick(stop_loss_price)
+            entry_p = snap_price_to_contract_tick(symbol, entry_price)
+            tp_p = snap_price_to_contract_tick(symbol, take_profit_price)
+            sl_p = snap_price_to_contract_tick(symbol, stop_loss_price)
 
             # 建立括號單三聯件 (Parent + TP + SL)
             bracket = self.ib.bracketOrder(
@@ -457,9 +514,9 @@ class IBKREngine:
                 tif="DAY"
             )
 
-            # 強制設置每筆子單之 TIF 為 DAY，確保 CME 期貨與各商品通過 TWS 預設規則驗證
-            for o in bracket:
-                o.tif = "DAY"
+            # 母單 DAY、保護子單 (TP/SL) 設 GTC；期貨全三聯件啟用 outsideRth=True 以覆蓋 23 小時電子盤，
+            # 徹底防止日結過期裸倉及歐盤/盤前停損卡死於 PreSubmitted (whyHeld='trigger')
+            configure_bracket_order_params(bracket, sec_type)
 
             # 依序掛單 (由最後一筆 StopLoss transmit=True 觸發原子性全部送出)
             trades = []
@@ -484,12 +541,56 @@ class IBKREngine:
 
             return {
                 "success": True,
-                "msg": f"✅ 括號單發送成功！主單與停損單已成功掛入 IBKR 模擬伺服器 (Order ID: {bracket[0].orderId})",
+                "msg": f"✅ 括號單發送成功！主單與 GTC 停損單已成功掛入 IBKR 伺服器 (Order ID: {bracket[0].orderId})",
                 "parent_id": bracket[0].orderId
             }
         except Exception as e:
             logger.error(f"括號單發送失敗: {e}")
             return {"success": False, "msg": f"下單失敗: {e}"}
+
+    def place_protective_stop_order(
+        self,
+        symbol: str,
+        action: str,
+        quantity: float,
+        stop_price: float,
+        sec_type: str = "FUT"
+    ) -> Dict[str, Any]:
+        """
+        為裸露持倉單獨補掛 GTC 保護性停損單 (Orphan Position Guard)：
+        - 停損單強制 tif='GTC'，跨日不失效。
+        - 期貨合約 (FUT / CONTFUT) 強制啟用 outsideRth=True；美股現股 (STK) 維持 False。
+        """
+        if not self.connect():
+            return {"success": False, "msg": "無法連線至本地 TWS (Port 7497)"}
+
+        try:
+            contract = self.make_contract(symbol, sec_type)
+            action_clean = action.upper().strip()
+            qty_clean = abs(float(quantity))
+            snapped_stop = snap_price_to_contract_tick(symbol, stop_price)
+            is_futures = str(sec_type or "").upper() in ("FUT", "CONTFUT")
+
+            order = StopOrder(action_clean, qty_clean, snapped_stop)
+            order.tif = "GTC"
+            order.outsideRth = is_futures
+            trade = self.ib.placeOrder(contract, order)
+            self.ib.sleep(0.4)
+
+            logger.info(
+                f"🛡️ [裸倉保護停損單] {symbol} {action_clean} {qty_clean} STP @ {snapped_stop} "
+                f"(tif=GTC, outsideRth={is_futures}, OrderID: {trade.order.orderId})"
+            )
+            return {
+                "success": True,
+                "order_id": trade.order.orderId,
+                "stop_price": snapped_stop,
+                "tif": "GTC",
+                "outsideRth": is_futures
+            }
+        except Exception as e:
+            logger.error(f"補掛保護性停損單失敗 ({symbol}): {e}")
+            return {"success": False, "msg": f"補掛停損單失敗: {e}"}
 
     def place_market_order(self, symbol: str, action: str, quantity: int, sec_type: str = "STK") -> Dict[str, Any]:
         """
@@ -500,7 +601,7 @@ class IBKREngine:
 
         try:
             contract = self.make_contract(symbol, sec_type)
-            order = MarketOrder(action.upper().strip(), quantity)
+            order = MarketOrder(action.upper().strip(), quantity, tif="DAY")
             trade = self.ib.placeOrder(contract, order)
 
             insert_trade_log(
@@ -816,7 +917,9 @@ class IBKREngine:
             account_values = self.ib.accountValues()
             
             eur_cash = 0.0
+            eur_accrued = 0.0
             jpy_cash = 0.0
+            jpy_fx_rate_ledger = None
             for v in account_values:
                 if v.tag in ["CashBalance", "TotalCashBalance", "$LEDGER-TotalCashBalance"]:
                     if v.currency == "EUR":
@@ -829,24 +932,40 @@ class IBKREngine:
                             jpy_cash = float(v.value)
                         except Exception:
                             pass
+                elif v.tag in ["AccruedCash", "$LEDGER-AccruedCash"] and v.currency == "EUR":
+                    try:
+                        eur_accrued = float(v.value)
+                    except Exception:
+                        pass
+                elif v.tag in ["ExchangeRate", "$LEDGER-ExchangeRate"] and v.currency == "JPY":
+                    try:
+                        ex = float(v.value)
+                        if ex > 0:
+                            jpy_fx_rate_ledger = 1.0 / ex
+                    except Exception:
+                        pass
 
-            logger.info(f"💵 [外匯現金敞口掃描] EUR 餘額: {eur_cash:,.2f} EUR | JPY 餘額: {jpy_cash:,.0f} JPY")
+            logger.info(
+                f"💵 [外匯現金敞口掃描] EUR 餘額: {eur_cash:,.2f} EUR (應計利息: {eur_accrued:,.2f}) | "
+                f"JPY 餘額: {jpy_cash:,.0f} JPY"
+            )
 
-            # 1. 處理 EUR 敞口 (門檻 ±100 EUR)
+            # 1. 處理 EUR 敞口 (門檻 ±100 EUR；若為負債則連同負應計利息一併清償，杜絕次月殘留負債)
             if eur_cash < -100:
-                rebalance_eur_qty = int(abs(eur_cash))
+                accrued_cover = abs(eur_accrued) if eur_accrued < 0 else 0.0
+                rebalance_eur_qty = int(math.ceil(abs(eur_cash) + accrued_cover))
                 action_info = {
                     "currency": "EUR",
                     "current_balance": eur_cash,
                     "target_action": "BUY",
                     "contract": "EURUSD",
                     "quantity": rebalance_eur_qty,
-                    "description": f"買入 {rebalance_eur_qty:,} EUR.USD 以平掉 -{rebalance_eur_qty:,} EUR 借貸負債"
+                    "description": f"買入 {rebalance_eur_qty:,} EUR.USD 以清償 {eur_cash:,.2f} EUR 本金與 {eur_accrued:,.2f} EUR 應計負息"
                 }
                 if not dry_run:
                     contract = Forex("EURUSD")
                     self.ib.qualifyContracts(contract)
-                    order = MarketOrder("BUY", rebalance_eur_qty)
+                    order = MarketOrder("BUY", rebalance_eur_qty, tif="DAY")
                     trade = self.ib.placeOrder(contract, order)
                     action_info["order_id"] = trade.order.orderId
                     action_info["status"] = "Order Placed"
@@ -877,7 +996,7 @@ class IBKREngine:
                 if not dry_run:
                     contract = Forex("EURUSD")
                     self.ib.qualifyContracts(contract)
-                    order = MarketOrder("SELL", rebalance_eur_qty)
+                    order = MarketOrder("SELL", rebalance_eur_qty, tif="DAY")
                     trade = self.ib.placeOrder(contract, order)
                     action_info["order_id"] = trade.order.orderId
                     action_info["status"] = "Order Placed"
@@ -908,7 +1027,7 @@ class IBKREngine:
                         rate = float(p)
                         break
                 if not rate:
-                    rate = 159.50  # 安全估計基準
+                    rate = jpy_fx_rate_ledger if jpy_fx_rate_ledger else 160.50  # 優先使用 $LEDGER 匯率
 
                 if jpy_cash > 10000:
                     # 買入 USD 換回美元 (賣 JPY)
@@ -923,7 +1042,7 @@ class IBKREngine:
                         "description": f"以匯率 ~{rate:.3f} 買入 {usd_to_buy:,} USD.JPY (賣出約 {usd_to_buy * rate:,.0f} JPY 換回美元)"
                     }
                     if not dry_run:
-                        order = MarketOrder("BUY", usd_to_buy)
+                        order = MarketOrder("BUY", usd_to_buy, tif="DAY")
                         trade = self.ib.placeOrder(c_usdjpy, order)
                         action_info["order_id"] = trade.order.orderId
                         action_info["status"] = "Order Placed"
@@ -954,7 +1073,7 @@ class IBKREngine:
                         "description": f"以匯率 ~{rate:.3f} 賣出 {usd_to_sell:,} USD.JPY (買入約 {usd_to_sell * rate:,.0f} JPY 償還借貸負債)"
                     }
                     if not dry_run:
-                        order = MarketOrder("SELL", usd_to_sell)
+                        order = MarketOrder("SELL", usd_to_sell, tif="DAY")
                         trade = self.ib.placeOrder(c_usdjpy, order)
                         action_info["order_id"] = trade.order.orderId
                         action_info["status"] = "Order Placed"

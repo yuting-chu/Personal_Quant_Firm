@@ -4,6 +4,37 @@
 
 ---
 
+## [1.23.0] - 2026-12-06
+
+### 🛡️ 週度審計全面整改 (P0–P2)：GTC 全時段停損、裸倉守護、帳房修復、全品種濾網與 Gemini 配額防護
+
+#### 關鍵安全與帳務修復 (P0 Fixed)
+- **🛑 修復括號子單過期與盤外停損癱瘓 (`modules/ibkr_engine.py`)**：
+  - 新增 `configure_bracket_order_params()`：母單維持 `tif="DAY"`，保護子單（停利/停損）全面改為 **`tif="GTC"`**，杜絕日結/跨日後停損單自動作廢導致隔夜裸倉。
+  - 期貨合約（`FUT`/`CONTFUT`）強制啟用 **`outsideRth=True`**，根除歐盤/美盤前停損單卡死於 `PreSubmitted (whyHeld='trigger')` 釀成 `4x–6x` 預算爆虧之缺陷；美股現股 (`STK`) 依規定維持 `outsideRth=False`。
+  - 新增 `place_protective_stop_order()` 支援為無保護部位單獨補掛 GTC 停損單；並為市價單與外匯平帳單補齊 `tif="DAY"` 及歐元應計負息清償計算。
+- **🚨 新增裸倉停損守護 (`scripts/daemon_auto_trader.py`)**：
+  - 新增 `compute_orphan_protective_stop()` 與 `Orphan Position Guard`：活躍盤面巡檢若發現任何在倉部位缺少正確平倉方向之有效停損單，自動依即時 ATR 與 `minTick` 補掛 GTC 保護停損（含 10 分鐘防連發冷卻）。
+- **📒 修復 SQLite 三大生產會計與時區 Bug (`modules/database.py` & `modules/ibkr_engine.py`)**：
+  - 移除 `record_execution_fill()` 與 `update_fill_commission_pnl()` 對 IBKR `realizedPNL` 重複扣除手續費之錯誤（IBKR 回報本身已扣雙邊費用，並同步修復本週 197 筆歷史帳目，精準對齊 `-$2,601.16`）。
+  - `order_id` 掛單配對新增同品種比對 `_symbols_match()`（相容 `/M6J`↔`/MJY`），杜絕 IB Gateway 重啟後 `orderId` 重置造成 `/MJY` 覆寫 `/MBT` 並偽造假虧損（並已清理 `id=624, 698` 兩筆受污染紀錄）。
+  - 新增 `resolve_execution_timestamp_taipei()` 防護 `ib_insync` 即時 `execDetails` `-8h` 時區偏移，恢復美盤午後單日硬熔斷精準度。
+
+#### 策略風控與配額優化 (P1 & P2 Enhanced)
+- **📐 全品種 15M ADX 濾網與移除 `NEUTRAL` 強推開倉 (`scripts/daemon_auto_trader.py`)**：
+  - 將 `15M ADX >= 20` 震盪攔截從僅限 `/MNQ` 推廣至全 9 檔資產（且淨部位沖銷優先執行不受新開倉濾網阻擋，並加設 120 秒防重複平倉鎖）。
+  - 廢除 `NEUTRAL` 技術體制下以宏觀新聞情緒強行開倉的覆寫邏輯，情緒專注透過 `risk_multiplier` 調節部位規模。
+- **🎯 動態 ATR 保本追蹤止損與 `TLT` 限倉保護 (`scripts/daemon_auto_trader.py`)**：
+  - 以 `compute_dynamic_breakeven_params()`（`max(1.5*ATR, 0.85*min_sl)` 觸發、鎖利 `max(0.25*ATR, 2*tick)`）取代硬編碼門檻，解決 `/MGC` `+$10` 雜訊過早掃保本的負偏態陷阱。
+  - 下調 `TLT` 最大規模 `q_max` 至 `300` 股（時段上限 2 次），並新增 `04:00–05:00 TST` 美股收盤前 60 分鐘禁開現股新倉保護窗 (`is_equity_close_cutoff`)。
+- **🤖 Gemini 429 配額退避與標題快取 (`modules/sentiment_engine.py` & `scripts/daemon_auto_trader.py`)**：
+  - 新增前 8 則新聞標題 SHA-256 快取（3 小時內標題未變動直接複用，零 API 消耗）與 429 配額 2 小時退避冷卻，同時記錄明確 `fallback_reason`。
+  - 守護進程活躍盤面情緒輪詢由 30 分鐘調為 60 分鐘，休市/結算時段不再空耗 LLM 配額。
+- **🧪 擴充自動化回歸測試 (`tests/test_audit_remediation.py`)**：
+  - 新增 `TestWeeklyAuditP0P1P2Fixes`（6 項完整測試涵蓋全部 P0–P2 修復），全專案 **39 項單元測試 100% 通過**。
+
+---
+
 ## [1.22.3] - 2026-12-05
 
 ### 🔌 修復 IBKR API Client 連線洩漏與 Streamlit 熱重載孤兒 Socket 問題 (Singleton Connection Pool & Reload Safety)

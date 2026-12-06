@@ -122,6 +122,21 @@ def insert_trade_log(
     conn.close()
 
 
+def _canonical_symbol(sym: str) -> str:
+    """將商品代碼正規化以防止 order_id 重複使用時跨品種誤配 (/M6J 與 /MJY 視為同品種)"""
+    clean = str(sym or "").replace("/", "").strip().upper()
+    if clean in ("M6J", "MJY"):
+        return "MJY"
+    return clean
+
+
+def _symbols_match(sym_a: str, sym_b: str) -> bool:
+    """判斷兩筆商品代碼是否屬於同一合約品種"""
+    ca = _canonical_symbol(sym_a)
+    cb = _canonical_symbol(sym_b)
+    return bool(ca and cb and ca == cb)
+
+
 def record_execution_fill(
     order_id: int,
     exec_id: str,
@@ -137,10 +152,13 @@ def record_execution_fill(
     """
     原子寫入/更新實體成交明細至 trade_logs:
     1. 若已有相同 exec_id，更新其價格、數量、手續費、損益、狀態與時戳。
-    2. 若已有相同 order_id 的掛單尚未綁定 exec_id，原地更新該筆委託單為已成交，並更新時戳為實體成交時戳。
-    3. 若為新成交 (例如停損單/停利單觸發)，插入全新已成交紀錄。
-    防禦過濾：realized_pnl 與 commission 若為極端數值 (UNSET_DOUBLE 1.79e+308)，自動校正為 0.0。
-    net_pnl = round(realized_pnl - commission, 2)
+    2. 若已有相同 order_id 且「同商品品種」的掛單尚未綁定 exec_id，原地更新該筆委託單為已成交
+       （嚴格比對 symbol，徹底杜絕 IB Gateway 重啟後 order_id 重置造成跨品種覆寫污染）。
+    3. 若為新成交 (例如停損單/停利單觸發或 order_id 屬於舊品種)，插入全新已成交紀錄。
+    防禦過濾與會計準則：
+    - realized_pnl 與 commission 若為極端數值 (UNSET_DOUBLE 1.79e+308)，自動校正為 0.0。
+    - IBKR CommissionReport.realizedPNL 本身已扣除開倉與平倉雙邊手續費（開倉為 0.0），
+      故 pnl 直接紀錄 safe_pnl，絕不重複扣除 safe_comm；commission 獨立存於 commission 欄位。
     """
     conn = sqlite3.connect(DB_PATH)
     c = conn.cursor()
@@ -148,7 +166,8 @@ def record_execution_fill(
         # 防禦極端數值 (IBKR UNSET_DOUBLE)
         safe_pnl = 0.0 if (realized_pnl is None or abs(realized_pnl) > 1e10) else float(realized_pnl)
         safe_comm = 0.0 if (commission is None or abs(commission) > 1e10) else float(commission)
-        net_pnl = round(safe_pnl - safe_comm, 2)
+        # IBKR realizedPNL 已為淨已實現損益 (含雙邊手續費)，切勿再減去 safe_comm 造成雙重扣費
+        net_pnl = round(safe_pnl, 2)
         side_clean = "買進" if side.upper() in ["BOT", "BUY"] else "賣出"
         act_desc = f"{side_clean} {shares} {symbol} @ 成交價 ${price:.4f}"
         fill_ts = timestamp or get_taipei_timestamp()
@@ -167,18 +186,25 @@ def record_execution_fill(
                 conn.commit()
                 return True
 
-        # 2. 檢查是否有相同 order_id 的掛單尚未綁定 exec_id
+        # 2. 檢查是否有相同 order_id 且「同商品品種」的掛單尚未綁定 exec_id
         if order_id and order_id > 0:
-            c.execute("SELECT id FROM trade_logs WHERE order_id = ? AND (exec_id IS NULL OR exec_id = '')", (order_id,))
-            pending_row = c.fetchone()
-            if pending_row:
-                row_id = pending_row[0]
+            c.execute(
+                "SELECT id, symbol FROM trade_logs WHERE order_id = ? AND (exec_id IS NULL OR exec_id = '') ORDER BY id DESC",
+                (order_id,)
+            )
+            pending_rows = c.fetchall()
+            matched_row_id = None
+            for prow_id, prow_sym in pending_rows:
+                if _symbols_match(prow_sym, symbol):
+                    matched_row_id = prow_id
+                    break
+            if matched_row_id is not None:
                 c.execute('''
                     UPDATE trade_logs
-                    SET timestamp = ?, action = ?, pnl = ?, audit_status = '已成交',
+                    SET timestamp = ?, symbol = ?, action = ?, pnl = ?, audit_status = '已成交',
                         exec_id = ?, price = ?, quantity = ?, commission = ?
                     WHERE id = ?
-                ''', (fill_ts, act_desc, net_pnl, exec_id, price, shares, safe_comm, row_id))
+                ''', (fill_ts, symbol, act_desc, net_pnl, exec_id, price, shares, safe_comm, matched_row_id))
                 conn.commit()
                 return True
 
@@ -207,6 +233,7 @@ def update_fill_commission_pnl(exec_id: str, commission: float, realized_pnl: fl
     """
     收到 IBKR commissionReport 時原子更新對應成交的 commission 與 net pnl。
     防禦過濾極端數值 (UNSET_DOUBLE 1.79e+308)。
+    註：IBKR realizedPNL 本身已扣雙邊手續費，直接寫入 safe_pnl 不重複扣費。
     """
     if not exec_id:
         return False
@@ -215,7 +242,7 @@ def update_fill_commission_pnl(exec_id: str, commission: float, realized_pnl: fl
     try:
         safe_pnl = 0.0 if (realized_pnl is None or abs(realized_pnl) > 1e10) else float(realized_pnl)
         safe_comm = 0.0 if (commission is None or abs(commission) > 1e10) else float(commission)
-        net_pnl = round(safe_pnl - safe_comm, 2)
+        net_pnl = round(safe_pnl, 2)
         c.execute('''
             UPDATE trade_logs
             SET commission = ?, pnl = ?, audit_status = '已成交'

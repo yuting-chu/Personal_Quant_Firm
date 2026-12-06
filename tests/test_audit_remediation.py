@@ -103,7 +103,8 @@ class TestDatabaseExecutionTracking(unittest.TestCase):
         self.assertEqual(row[0], "已成交")
         self.assertEqual(row[1], 26001.0)
         self.assertEqual(row[2], 1.22)
-        self.assertEqual(row[3], -1.22)  # net_pnl = 0 - 1.22
+        # IBKR 開倉成交 realized_pnl 為 0.0，手續費獨立存於 commission 欄位，絕不重複扣除
+        self.assertEqual(row[3], 0.0)
 
         # 3. 模擬後續手續費與平倉損益更新 (commissionReportEvent)
         ok_comm = update_fill_commission_pnl(test_exec, commission=1.25, realized_pnl=50.0)
@@ -119,7 +120,8 @@ class TestDatabaseExecutionTracking(unittest.TestCase):
         conn.close()
 
         self.assertEqual(row[0], 1.25)
-        self.assertEqual(row[1], 48.75)  # 50.0 - 1.25
+        # IBKR realizedPNL=50.0 本身已扣除雙邊手續費，不得再減 1.25 造成雙重扣費
+        self.assertEqual(row[1], 50.0)
 
     def test_circuit_breaker_filters_pending_orders(self):
         """確認未成交的掛單 (pnl=0.0) 不會干擾已成交損益統計"""
@@ -481,6 +483,219 @@ class TestProductionHotfixRegressions(unittest.TestCase):
             self.assertEqual(eng_new_thread.client_id, 401)
         finally:
             ib_mod._ENGINE_REGISTRY.pop(test_port, None)
+
+
+class TestWeeklyAuditP0P1P2Fixes(unittest.TestCase):
+    """2026-12-06 週度審計 P0/P1/P2 全面修復回歸測試"""
+
+    def test_order_id_collision_blocks_cross_symbol_overwrite(self):
+        """IB Gateway 重啟後 orderId=7 重複使用：/MJY 成交絕不可覆寫舊 /MBT 掛單"""
+        test_oid = 999907
+        test_exec_mjy = "TEST_EXEC_COLLISION_MJY"
+        test_exec_m6j = "TEST_EXEC_ALIAS_M6J"
+
+        conn = sqlite3.connect(DB_PATH)
+        c = conn.cursor()
+        c.execute("DELETE FROM trade_logs WHERE order_id = ? OR exec_id IN (?, ?)", (test_oid, test_exec_mjy, test_exec_m6j))
+        conn.commit()
+        conn.close()
+
+        try:
+            # 1. 插入一筆舊的 /MBT 掛單 (order_id=999907)
+            insert_trade_log(
+                symbol="/MBT",
+                action="SELL 1 /MBT @ 限價 $53000.0",
+                pnl=0.0,
+                strategy_type="測試掛單",
+                reason="測試跨品種碰撞",
+                audit_status="已委託 (掛單中)",
+                order_id=test_oid,
+                price=53000.0,
+                quantity=1.0
+            )
+
+            # 2. 同一個 order_id 收到 /MJY 成交 (0.00622) -> 必須獨立 INSERT，絕不覆寫 /MBT！
+            record_execution_fill(
+                order_id=test_oid,
+                exec_id=test_exec_mjy,
+                symbol="/MJY",
+                side="SLD",
+                price=0.00622,
+                shares=1.0,
+                commission=0.40,
+                realized_pnl=0.0
+            )
+
+            conn = sqlite3.connect(DB_PATH)
+            c = conn.cursor()
+            c.execute("SELECT symbol, price, audit_status, exec_id FROM trade_logs WHERE order_id = ? ORDER BY id ASC", (test_oid,))
+            rows = c.fetchall()
+            conn.close()
+
+            self.assertEqual(len(rows), 2, "跨品種碰撞必須保留舊 /MBT 並新增獨立 /MJY 成交紀錄")
+            self.assertEqual(rows[0][0], "/MBT")
+            self.assertEqual(rows[0][1], 53000.0)
+            self.assertEqual(rows[0][2], "已委託 (掛單中)")
+            self.assertIsNone(rows[0][3])
+            self.assertEqual(rows[1][0], "/MJY")
+            self.assertAlmostEqual(rows[1][1], 0.00622, places=5)
+            self.assertEqual(rows[1][2], "已成交")
+
+            # 3. 驗證同品種別名 /M6J 掛單遇到 /MJY 成交仍可正確原地配對更新
+            insert_trade_log(
+                symbol="/M6J",
+                action="BUY 1 /M6J @ 限價 $0.006230",
+                pnl=0.0,
+                strategy_type="測試掛單",
+                reason="測試同品種別名",
+                audit_status="已委託 (掛單中)",
+                order_id=test_oid + 1,
+                price=0.006230,
+                quantity=1.0
+            )
+            record_execution_fill(
+                order_id=test_oid + 1,
+                exec_id=test_exec_m6j,
+                symbol="/MJY",
+                side="BOT",
+                price=0.006231,
+                shares=1.0,
+                commission=0.40,
+                realized_pnl=0.0
+            )
+            conn = sqlite3.connect(DB_PATH)
+            c = conn.cursor()
+            c.execute("SELECT COUNT(*), MAX(audit_status), MAX(symbol) FROM trade_logs WHERE order_id = ?", (test_oid + 1,))
+            cnt, st, sym = c.fetchone()
+            conn.close()
+            self.assertEqual(cnt, 1, "/M6J 與 /MJY 同品種應原地合併更新")
+            self.assertEqual(st, "已成交")
+            self.assertEqual(sym, "/MJY")
+        finally:
+            conn = sqlite3.connect(DB_PATH)
+            c = conn.cursor()
+            c.execute("DELETE FROM trade_logs WHERE order_id IN (?, ?) OR exec_id IN (?, ?)", (test_oid, test_oid + 1, test_exec_mjy, test_exec_m6j))
+            conn.commit()
+            conn.close()
+
+    def test_bracket_order_gtc_and_outside_rth(self):
+        """驗證括號單母單 DAY、子單 GTC，且僅期貨啟用 outsideRth=True (STK 維持 False)"""
+        from modules.ibkr_engine import configure_bracket_order_params
+
+        class _DummyOrder:
+            def __init__(self):
+                self.tif = "DAY"
+                self.outsideRth = False
+
+        fut_bracket = [_DummyOrder(), _DummyOrder(), _DummyOrder()]
+        configure_bracket_order_params(fut_bracket, "FUT")
+        self.assertEqual(fut_bracket[0].tif, "DAY")
+        self.assertEqual(fut_bracket[1].tif, "GTC")
+        self.assertEqual(fut_bracket[2].tif, "GTC")
+        self.assertTrue(fut_bracket[0].outsideRth)
+        self.assertTrue(fut_bracket[1].outsideRth)
+        self.assertTrue(fut_bracket[2].outsideRth)
+
+        stk_bracket = [_DummyOrder(), _DummyOrder(), _DummyOrder()]
+        configure_bracket_order_params(stk_bracket, "STK")
+        self.assertEqual(stk_bracket[0].tif, "DAY")
+        self.assertEqual(stk_bracket[1].tif, "GTC")
+        self.assertEqual(stk_bracket[2].tif, "GTC")
+        self.assertFalse(stk_bracket[0].outsideRth)
+        self.assertFalse(stk_bracket[1].outsideRth)
+        self.assertFalse(stk_bracket[2].outsideRth)
+
+    def test_execution_timestamp_live_tz_drift_guard(self):
+        """驗證即時 execDetails -8h 時區偏移會被自動校正為真實台北時間，歷史同步維持精準轉換"""
+        from datetime import timezone
+        from modules.ibkr_engine import resolve_execution_timestamp_taipei, TAIPEI_TZ
+
+        real_now_tpe = datetime(2026, 12, 4, 22, 3, 32, tzinfo=TAIPEI_TZ)
+        # 模擬 ib_insync 即時回調給出偏移 -8h 之 UTC (06:03:32 UTC -> +8h 會誤算成 14:03:32)
+        shifted_live_utc = datetime(2026, 12, 4, 6, 3, 32, tzinfo=timezone.utc)
+        live_ts = resolve_execution_timestamp_taipei(shifted_live_utc, now_tpe=real_now_tpe, is_live_callback=True)
+        self.assertEqual(live_ts, "2026-12-04 22:03:32")
+
+        # 模擬 reqExecutions 歷史同步回傳真實 UTC (14:03:32 UTC -> 22:03:32 TST)
+        accurate_hist_utc = datetime(2026, 12, 4, 14, 3, 32, tzinfo=timezone.utc)
+        hist_ts = resolve_execution_timestamp_taipei(accurate_hist_utc, now_tpe=real_now_tpe, is_live_callback=False)
+        self.assertEqual(hist_ts, "2026-12-04 22:03:32")
+
+    def test_dynamic_atr_breakeven_and_orphan_stop(self):
+        """驗證動態 ATR 保本門檻解除 /MGC +$10 雜訊陷阱，以及裸倉 GTC 停損價方向與 Tick 規整"""
+        from scripts.daemon_auto_trader import compute_dynamic_breakeven_params, compute_orphan_protective_stop
+
+        mgc_cfg = ASSET_CONFIG["/MGC"]
+        trig, buf = compute_dynamic_breakeven_params(14.0, mgc_cfg)
+        self.assertAlmostEqual(trig, 21.0, places=2)  # 1.5 * 14.0 = 21.0 (遠高於舊硬編碼 10.0)
+        self.assertAlmostEqual(buf, 3.5, places=2)    # 0.25 * 14.0 = 3.5
+
+        # 裸倉保護停損：多單停損必須嚴格低於 min(成本, 現價) 且符合 minTick
+        m6e_stop = compute_orphan_protective_stop(True, 1.08293, 1.08315, 0.0012, ASSET_CONFIG["/M6E"])
+        self.assertLess(m6e_stop, 1.08293)
+        self.assertAlmostEqual(m6e_stop, round(m6e_stop, 4), places=6)
+
+        m6j_stop = compute_orphan_protective_stop(True, 0.0062303, 0.006230, 0.000015, ASSET_CONFIG["/M6J"])
+        self.assertLess(m6j_stop, 0.006230)
+        self.assertAlmostEqual(m6j_stop * 1_000_000, round(m6j_stop * 1_000_000), places=6)
+
+        # 空單停損必須嚴格高於 max(成本, 現價)
+        mgc_short_stop = compute_orphan_protective_stop(False, 3687.7, 3700.0, 12.0, mgc_cfg)
+        self.assertGreater(mgc_short_stop, 3700.0)
+
+    def test_strategy_guards_neutral_tlt_and_sentiment_throttle(self):
+        """驗證 NEUTRAL 不再開單、TLT 限倉 300 股與收盤前 60 分鐘禁開窗、休市情緒節流"""
+        from scripts.daemon_auto_trader import (
+            evaluate_technical_direction,
+            is_equity_close_cutoff,
+            should_refresh_sentiment,
+        )
+
+        self.assertEqual(evaluate_technical_direction("BULL"), "BUY")
+        self.assertEqual(evaluate_technical_direction("BEAR"), "SELL")
+        self.assertIsNone(evaluate_technical_direction("NEUTRAL"))
+
+        self.assertEqual(ASSET_CONFIG["TLT"]["q_max"], 300)
+        self.assertEqual(ASSET_CONFIG["TLT"]["session_quotas"]["US_RTH"], 2)
+        self.assertTrue(is_equity_close_cutoff(datetime(2026, 12, 4, 4, 30)))
+        self.assertFalse(is_equity_close_cutoff(datetime(2026, 12, 4, 3, 59)))
+        self.assertFalse(is_equity_close_cutoff(datetime(2026, 12, 4, 5, 0)))
+
+        now = datetime(2026, 12, 6, 15, 0)
+        self.assertTrue(should_refresh_sentiment(now, datetime.min, "WEEKEND_CLOSED"))
+        self.assertFalse(should_refresh_sentiment(now, now - timedelta(hours=3), "WEEKEND_CLOSED"))
+        self.assertFalse(should_refresh_sentiment(now, now - timedelta(minutes=45), "US_RTH"))
+        self.assertTrue(should_refresh_sentiment(now, now - timedelta(minutes=61), "US_RTH"))
+
+    def test_sentiment_engine_headline_cache_and_429_cooldown(self):
+        """驗證 Gemini 標題快取避免重複調用 API，以及 429 配額退避冷卻機制"""
+        from unittest.mock import patch
+        import modules.sentiment_engine as se
+
+        se.reset_gemini_quota_state()
+        sample_news = [{"title": "Fed Holds Rates Steady", "date": "2026-12-06"}]
+        fake_json = '{"sentiment_score": 0.25, "regime_label": "溫和樂觀", "volatility_shock_flag": false, "confidence_score": 0.8, "key_drivers": ["利率維持不變"], "macro_factors": {"inflation_pressure": 0.1, "liquidity_outlook": 0.2, "geopolitical_risk": 0.2}, "risk_multiplier": 1.0, "execution_recommendation": "常態運行"}'
+
+        try:
+            with patch.object(se, "fetch_yahoo_finance_news", return_value=sample_news), \
+                 patch.object(se, "generate_content_with_fallback", return_value=fake_json) as mock_gen:
+                r1 = se.get_market_sentiment(api_key="DUMMY_KEY", persist_report=False)
+                r2 = se.get_market_sentiment(api_key="DUMMY_KEY", persist_report=False)
+                self.assertEqual(mock_gen.call_count, 1, "相同新聞標題第二次應命中快取，不重複消耗 Gemini 配額")
+                self.assertIn("Headline-Cached", r2.get("model_source", ""))
+                self.assertAlmostEqual(r1["sentiment_score"], 0.25)
+
+            # 模擬新聞更新並觸發 429 配額上限 -> 下一次必須跳過 Gemini 直接走啟發式備援
+            se.reset_gemini_quota_state()
+            with patch.object(se, "fetch_yahoo_finance_news", return_value=[{"title": "Breaking News 2", "date": "2026-12-06"}]), \
+                 patch.object(se, "generate_content_with_fallback", side_effect=RuntimeError("429 You exceeded your current quota")) as mock_429:
+                f1 = se.get_market_sentiment(api_key="DUMMY_KEY", persist_report=False)
+                f2 = se.get_market_sentiment(api_key="DUMMY_KEY", persist_report=False)
+                self.assertEqual(mock_429.call_count, 1, "觸發 429 後冷卻期內不應反覆撞牆調用 API")
+                self.assertEqual(f1.get("fallback_reason"), "GEMINI_429_QUOTA_EXCEEDED")
+                self.assertIn("GEMINI_429_COOLDOWN", f2.get("fallback_reason", ""))
+        finally:
+            se.reset_gemini_quota_state()
 
 
 if __name__ == "__main__":
