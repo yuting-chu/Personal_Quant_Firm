@@ -135,6 +135,23 @@ except ImportError:
 logger = logging.getLogger("IBKREngine")
 
 
+def is_client_id_conflict_error(err: Exception) -> bool:
+    """判斷 IBKR 連線異常是否屬於真正的 clientId 佔用衝突 (Error 326 / already in use)"""
+    msg = str(err or "").lower()
+    return any(tok in msg for tok in ("326", "client id is already in use", "already in use", "unable to connect as the client id"))
+
+
+def build_reconnect_client_id_candidates(preferred_client_id: int, include_fallbacks: bool = True) -> List[int]:
+    """
+    建構重連候選 clientId 清單：
+    - 永遠以固定主 _preferred_client_id 為第一順位，防止每次重連飄移成隨機 ID (659 -> 674) 導致失去 GTC 舊單改單/撤單權限。
+    - 僅當發生明確 Error 326 衝突時才啟用次級備用 ID。
+    """
+    if not include_fallbacks:
+        return [preferred_client_id]
+    return [preferred_client_id, preferred_client_id + 5, preferred_client_id + 15]
+
+
 class IBKREngine:
     """
     IBKR 本地 Socket 連線與交易控制器
@@ -142,6 +159,7 @@ class IBKREngine:
     def __init__(self, host: str = "127.0.0.1", port: int = 7497, client_id: int = 10):
         self.host = host
         self.port = port
+        self._preferred_client_id = client_id
         self.client_id = client_id
         self.ib: Optional[Any] = None
         self._connected = False
@@ -152,8 +170,11 @@ class IBKREngine:
 
     def connect(self, timeout: int = 3) -> bool:
         """
-        建立與本地 TWS / IB Gateway 的 Socket 連線
-        若遭遇 Error 326 (clientId 佔用衝突)，自動輪詢備用 clientId，保證連線不中斷。
+        建立與本地 TWS / IB Gateway 的 Socket 連線：
+        1. 永遠優先嘗試固定 _preferred_client_id (如 AutoTrader 401)，避免重連後 clientId 隨機飄移
+           造成既有 GTC 停損單無法修改 (Error 103) 或平倉時無法撤銷舊停損單。
+        2. 若因 Gateway 重啟中發生一般網路/超時失敗，直接返回 False 待下一輪以同一個主 ID 重連；
+           僅在明確遭遇 Error 326 (clientId 佔用衝突) 時才輪詢次級備用 ID。
         """
         if not HAS_IB_INSYNC:
             logger.error("ib_insync 套件未安裝")
@@ -164,10 +185,9 @@ class IBKREngine:
             self._setup_event_handlers()
             return True
 
-        # 自動防衝突候選 Client ID 清單
-        import random
-        candidate_ids = [self.client_id, self.client_id + 5, self.client_id + 15, random.randint(500, 899)]
-        for cid in candidate_ids:
+        preferred_id = getattr(self, "_preferred_client_id", self.client_id)
+        candidate_ids = build_reconnect_client_id_candidates(preferred_id, include_fallbacks=True)
+        for idx, cid in enumerate(candidate_ids):
             try:
                 self.ib = IB()
                 # 防呆超時鎖：禁止 ib_insync 預設 0 秒無限期死等（避免 Error 1100 遠端斷線時交易進程卡死數小時）
@@ -191,6 +211,10 @@ class IBKREngine:
                         self.ib.disconnect()
                 except Exception:
                     pass
+                # 若非 Error 326 clientId 衝突 (例如 Gateway 尚在重啟中 ConnectionRefused/Timeout)，
+                # 切勿跳號至備用 ID，直接結束本輪等待下一次以原主 ID (401) 乾淨重連！
+                if idx == 0 and not is_client_id_conflict_error(e):
+                    break
 
         self._connected = False
         return False
@@ -1152,8 +1176,12 @@ def get_ibkr_engine(port: int = 7497, client_id: int = 10, force_new: bool = Fal
         except Exception:
             pass
 
-    # 若沿用既有連線池但因斷線/跨執行緒重建，保留原本主 client_id (非 force_new 時)，防止 ID 飄移
-    target_cid = existing.client_id if (existing is not None and not force_new) else client_id
+    # 若沿用既有連線池但因斷線/跨執行緒重建，保留原本固定主 _preferred_client_id (非 force_new 時)，防止 ID 飄移
+    target_cid = (
+        getattr(existing, "_preferred_client_id", existing.client_id)
+        if (existing is not None and not force_new)
+        else client_id
+    )
     new_engine = IBKREngine(port=port, client_id=target_cid)
     _ENGINE_REGISTRY[port] = new_engine
     _engine_instance = new_engine

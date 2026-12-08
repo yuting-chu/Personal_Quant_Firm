@@ -697,6 +697,56 @@ class TestWeeklyAuditP0P1P2Fixes(unittest.TestCase):
         finally:
             se.reset_gemini_quota_state()
 
+    def test_client_id_pinning_and_cross_client_stop_guards(self):
+        """驗證斷線重連不跳隨機 clientId、跨 clientId 保本改單防呆、與空倉殘留獨立 GTC 停損清掃"""
+        from modules.ibkr_engine import is_client_id_conflict_error, build_reconnect_client_id_candidates
+        from scripts.daemon_auto_trader import can_modify_stop_order, is_flat_orphan_standalone_stop
+
+        # 1. 僅明確 Error 326 才屬 clientId 衝突；一般網路超時/重啟拒連不得觸發隨機跳號
+        self.assertTrue(is_client_id_conflict_error(RuntimeError("Error 326: Unable to connect as the client id is already in use")))
+        self.assertFalse(is_client_id_conflict_error(ConnectionRefusedError("Connection refused")))
+        self.assertFalse(is_client_id_conflict_error(TimeoutError("API connection failed: Timeout")))
+        cands = build_reconnect_client_id_candidates(401)
+        self.assertEqual(cands[0], 401)
+        self.assertTrue(all(c < 500 for c in cands), "不應混入 500-899 隨機 clientId 導致跨重啟失權")
+
+        class _Ord:
+            def __init__(self, oid, pid, cid, otype):
+                self.orderId = oid
+                self.parentId = pid
+                self.clientId = cid
+                self.orderType = otype
+
+        class _Con:
+            def __init__(self, sym):
+                self.symbol = sym
+
+        class _St:
+            def __init__(self, st):
+                self.status = st
+
+        class _Tr:
+            def __init__(self, oid, pid, cid, otype, sym, st="PreSubmitted"):
+                self.order = _Ord(oid, pid, cid, otype)
+                self.contract = _Con(sym)
+                self.orderStatus = _St(st)
+
+        # 2. 保本改單權限守衛：杜絕 Error 103
+        foreign_stop = _Tr(15, 0, 659, "STP", "M6E")
+        own_stop = _Tr(15, 0, 401, "STP", "M6E")
+        self.assertFalse(can_modify_stop_order(foreign_stop, 401))
+        self.assertTrue(can_modify_stop_order(own_stop, 401))
+        self.assertTrue(can_modify_stop_order(foreign_stop, 0))
+
+        # 3. 空倉殘留獨立 GTC 停損清掃：僅撤銷「空倉 + 獨立 (parentId=0) + 同 clientId」之 STP 單
+        flat_orphan = _Tr(12, 0, 401, "STP", "MJY")
+        bracket_child_stop = _Tr(7155, 7153, 401, "STP", "MCL")  # 附屬於排隊母單 7153，絕不可誤撤
+        active_pos_stop = _Tr(18, 0, 401, "STP", "TLT")
+        self.assertTrue(is_flat_orphan_standalone_stop(flat_orphan, {"TLT"}, 401))
+        self.assertFalse(is_flat_orphan_standalone_stop(bracket_child_stop, {"TLT"}, 401))
+        self.assertFalse(is_flat_orphan_standalone_stop(active_pos_stop, {"TLT"}, 401))
+        self.assertFalse(is_flat_orphan_standalone_stop(foreign_stop, {"TLT"}, 401))
+
 
 if __name__ == "__main__":
     unittest.main()

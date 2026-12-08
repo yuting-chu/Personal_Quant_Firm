@@ -314,6 +314,38 @@ def evaluate_technical_direction(asset_regime: str) -> Optional[str]:
     return None
 
 
+def can_modify_stop_order(trade: Any, current_client_id: int) -> bool:
+    """
+    判斷本進程是否有權限修改/撤銷該筆停損單，防止跨 ClientId 改單觸發 IBKR Error 103 無限重試。
+    僅允許同 clientId 或 Master clientId == 0 操作。
+    """
+    order_cid = getattr(trade.order, "clientId", None)
+    if current_client_id == 0 or order_cid is None:
+        return True
+    return int(order_cid) == int(current_client_id)
+
+
+def is_flat_orphan_standalone_stop(trade: Any, open_pos_symbols: set, current_client_id: int) -> bool:
+    """
+    判斷委託是否屬於「部位已平倉歸零、卻殘留於交易所的獨立 GTC 停損單」：
+    - 必須為獨立單 (parentId == 0)，絕不誤撤仍在排隊之括號母單所附屬的子停損單；
+    - 必須為 STP / TRAIL 且狀態為 Submitted / PreSubmitted；
+    - 該標的當前已無任何持倉 (不在 open_pos_symbols 中)；
+    - 本進程具備撤單權限 (同 clientId 或 master 0)。
+    """
+    if getattr(trade.order, "parentId", 0) != 0:
+        return False
+    if getattr(trade.order, "orderType", "") not in ("STP", "TRAIL"):
+        return False
+    if getattr(trade.orderStatus, "status", "") not in ("Submitted", "PreSubmitted"):
+        return False
+    if not can_modify_stop_order(trade, current_client_id):
+        return False
+    sym = str(getattr(trade.contract, "symbol", "")).replace("/", "").strip().upper()
+    canonical = "MJY" if sym in ("M6J", "MJY") else sym
+    return canonical not in open_pos_symbols
+
+
 def should_refresh_sentiment(
     now: datetime,
     last_sentiment_time: datetime,
@@ -951,8 +983,25 @@ def run_daemon(interval_sec: int = 20, run_once: bool = False, port: int = 7497)
                 try:
                     engine.ib.reqMarketDataType(3)
                     positions = engine.ib.positions()
+                    open_pos_canonical = set()
+                    for p_chk in positions:
+                        if p_chk.position != 0:
+                            ps = str(p_chk.contract.symbol).replace("/", "").strip().upper()
+                            open_pos_canonical.add("MJY" if ps in ("M6J", "MJY") else ps)
+
                     stop_orders_by_sym = {}
                     for ot in engine.ib.openTrades():
+                        # 5.6-pre 空倉殘留獨立 GTC 停損清掃：若該標的部位已歸零卻仍殘留獨立 STP/TRAIL 單，立即撤銷防意外反手開裸倉
+                        if is_flat_orphan_standalone_stop(ot, open_pos_canonical, engine.client_id):
+                            add_recent_log(
+                                f"🧹 【殘留停損清掃】{ot.contract.symbol} 部位已歸零，撤銷殘留獨立停損單 "
+                                f"(Order ID {ot.order.orderId}, {ot.order.action} {ot.order.totalQuantity} @ {ot.order.auxPrice})，防意外反向開倉！"
+                            )
+                            try:
+                                engine.ib.cancelOrder(ot.order)
+                            except Exception as ce:
+                                logger.warning(f"撤銷殘留停損單失敗 (Order ID {ot.order.orderId}): {ce}")
+                            continue
                         if ot.order.orderType in ["STP", "TRAIL"] and ot.orderStatus.status in ["Submitted", "PreSubmitted", "PendingSubmit"]:
                             s_clean = ot.contract.symbol
                             if ot.contract.secType in ["CONTFUT", "FUT"]:
@@ -1046,6 +1095,14 @@ def run_daemon(interval_sec: int = 20, run_once: bool = False, port: int = 7497)
                                 cur_aux = float(st_trade.order.auxPrice or 0.0)
                                 should_adjust = (cur_aux < target_sl) if is_long else (cur_aux > target_sl or cur_aux == 0.0)
                                 if should_adjust and st_trade.order.orderId not in trailing_stop_triggered:
+                                    # 嚴格檢查 clientId 權限，杜絕跨 Client 修改舊單觸發 Error 103 每 20 秒無限洗版
+                                    if not can_modify_stop_order(st_trade, engine.client_id):
+                                        add_recent_log(
+                                            f"⚠️ 【保本改單跳過】{pos_sym} 停損單 (Order ID {st_trade.order.orderId}, clientId={st_trade.order.clientId}) "
+                                            f"非本進程 clientId={engine.client_id} 所建，無法跨 Client 修改（避免 Error 103 無限重試）。"
+                                        )
+                                        trailing_stop_triggered.add(st_trade.order.orderId)
+                                        continue
                                     dir_str = "多單" if is_long else "空單"
                                     action_str = "上修" if is_long else "下修"
                                     add_recent_log(

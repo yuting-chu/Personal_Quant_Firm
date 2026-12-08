@@ -4,6 +4,21 @@
 
 ---
 
+## [1.23.1] - 2026-12-08
+
+### 🔒 修復重連 `clientId` 隨機飄移、跨 Client 改單 `Error 103` 與空倉殘留 GTC 停損清掃
+
+#### 修復與強化 (Fixed & Enhanced)
+- **📌 固定主 `clientId` 重連策略 (`modules/ibkr_engine.py`)**：
+  - 新增 `_preferred_client_id`、`is_client_id_conflict_error()` 與 `build_reconnect_client_id_candidates()`：移除隨機 `500–899` 備援 ID；當 IB Gateway 重啟發生一般連線拒絕/超時時不再跳號，僅在明確遭遇 `Error 326` 佔用衝突時才短暫嘗試備用 ID，且下次乾淨重連永遠回歸固定主 ID (`401`)，確保 GTC 舊單改單與撤單權限不遺失。
+- **🛡️ 保本改單權限守衛與空倉殘留停損清掃 (`scripts/daemon_auto_trader.py`)**：
+  - 新增 `can_modify_stop_order()`：保本追蹤止損修改前嚴格核對 `clientId` 權限，徹底杜絕跨 Client 改單觸發 `Error 103` 每 20 秒洗版重試。
+  - 新增 `is_flat_orphan_standalone_stop()`：巡檢時若發現部位已平倉歸零、但交易所仍殘留同 Client 之獨立 (`parentId == 0`) GTC 停損單，自動撤銷以防止日後意外反向開立裸倉（不影響排隊中括號母單之子單）。
+- **🧪 擴充單元測試 (`tests/test_audit_remediation.py`)**：
+  - 新增 `test_client_id_pinning_and_cross_client_stop_guards`，全專案 **40 項單元測試 100% 通過**。
+
+---
+
 ## [1.23.0] - 2026-12-06
 
 ### 🛡️ 週度審計全面整改 (P0–P2)：GTC 全時段停損、裸倉守護、帳房修復、全品種濾網與 Gemini 配額防護
