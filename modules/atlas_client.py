@@ -1,0 +1,1360 @@
+#!/usr/bin/env python
+# -*- coding: utf-8 -*-
+
+"""
+Personal Quant Firm | Tech Supply Chain Atlas 唯讀投研轉接器 (Read-Only Atlas Research Client)
+=============================================================================================
+架構定位與嚴格邊界：
+1. 單一真相來源 (Single Source of Truth)：
+   - 不在 Personal_Quant_Company 複製供應鏈資料表，亦不重寫共單調 Ghosh 斷鏈模擬器。
+   - 優先透過 HTTP REST API (預設 http://127.0.0.1:8000, timeout=2.5s) 串接既有
+     Tech_Supply_Chain_Atlas 後端；當 FastAPI 未啟動時，自動以 SQLite 嚴格唯讀模式
+     (`mode=ro`) 讀取 `atlas.db` 既有落地欄位作為降級研報快照，並明確標註口徑差異。
+2. 嚴格唯讀與交易隔離：
+   - 絕不影響自動化交易守護進程、下單執行或既有風控熔斷規則。
+   - 所有 HTTP 與檔案讀取皆具短逾時與例外捕獲，離線時優雅降級，絕不阻斷 Streamlit 或排程研報。
+3. 計量與標的口徑防呆：
+   - 嚴格排除總經期貨 (/MES, /MGC, /M6J 等)、外匯與公債 ETF (TLT)，僅映射半導體與 AI 硬體現貨。
+   - 內建美股 ADR / 雙重上市 / 同代碼多事業部去重映射，並強制揭露「已覆蓋部位 % vs 未覆蓋資產 %」。
+   - 估值摘要嚴格區分 `STANDALONE_EQUITY` 與母公司綜合體 (`PARENT_EQUITY`)，並主動標示
+     `CYCLICAL_PEAK_TRAP`（景氣高點低本益比陷阱）與跨週期營益率對照。
+"""
+
+import json
+import logging
+import os
+import re
+import sqlite3
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+from urllib import error as url_error
+from urllib import parse as url_parse
+from urllib import request as url_request
+
+logger = logging.getLogger("AtlasResearchClient")
+
+DEFAULT_ATLAS_API_URL: str = os.environ.get(
+    "ATLAS_API_URL", "http://127.0.0.1:8000"
+).rstrip("/")
+
+DEFAULT_ATLAS_DB_PATH: str = os.environ.get(
+    "ATLAS_DB_PATH",
+    r"C:\Users\朱郁庭\github\Tech_Supply_Chain_Atlas\backend\atlas.db",
+)
+
+DEFAULT_HTTP_TIMEOUT_SEC: float = 2.5
+
+# 明確排除之總經期貨、外匯、大宗商品、公債與寬基/板塊 ETF（不可硬塞進實體供應鏈 X-Ray）
+NON_SUPPLY_CHAIN_EXCLUSIONS = {
+    "MES", "MNQ", "M2K", "MYM", "ES", "NQ", "RTY", "YM",
+    "MGC", "GC", "SI", "HG", "MCL", "CL", "NG", "MBT", "BTC", "ETH",
+    "M6E", "6E", "M6J", "MJY", "6J", "M6B", "6B", "M6A", "6A",
+    "EURUSD", "USDJPY", "GBPUSD", "AUDUSD", "USDCNH", "DXY", "UUP",
+    "TLT", "IEF", "SHY", "BND", "AGG", "LQD", "HYG", "TIP",
+    "GLD", "IAU", "SLV", "USO", "UNG", "DBC",
+    "SPY", "QQQ", "DIA", "IWM", "VTI", "VOO", "EEM", "EFA", "VIX", "UVXY",
+    "XLK", "XLC", "XLY", "XLF", "XLI", "XLV", "XLP", "XLE", "XLB", "XLRE", "XLU",
+}
+
+# 美股 ADR / 跨市場別名 / 多事業部主節點固定映射（避免重複代碼誤對內部部門）
+US_ADR_AND_ALIAS_TO_NODE: Dict[str, str] = {
+    "TSM": "COMP_TSMC",             # 2330.TW ADR
+    "2330": "COMP_TSMC",
+    "ASML": "COMP_ASML",            # ASML.AS ADR / NASDAQ
+    "UMC": "COMP_UMC",              # 2303.TW ADR
+    "2303": "COMP_UMC",
+    "ASX": "COMP_ASE_GROUP",        # 3711.TW ADR
+    "3711": "COMP_ASE_GROUP",
+    "GOOG": "COMP_GOOGLE",          # Alphabet Class C -> GOOGL node
+    "AAPL": "COMP_APPLE",           # 優先映射整機主體，避免誤配 COMP_APPLE_SILICON
+    "005930.KS": "COMP_SAMSUNG_MEMORY",  # 同代碼多部門時預設映射記憶體主體（會於備註揭露）
+    "SSNLF": "COMP_SAMSUNG_MEMORY",
+    "TOELY": "COMP_TOKYO_ELECTRON", # 8035.T ADR
+    "ATEYY": "COMP_ADVANTEST",      # 6857.T ADR
+    "IFNNY": "COMP_INFINEON",       # IFX.DE ADR
+    "ASMIY": "COMP_ASMI",           # ASM.AS ADR
+    "SIEGY": "COMP_SIEMENS_EDA",    # SIE.DE ADR
+    "SMICY": "COMP_SMIC",           # 0981.HK ADR
+    "MRAAY": "COMP_MURATA",         # 6981.T ADR
+    "HOYAF": "COMP_HOYA",           # 7741.T ADR
+    "SHECY": "COMP_SHIN_ETSU",      # 4063.T ADR
+    "DISPF": "COMP_DISCO",          # 6146.T ADR
+    "2317": "COMP_FOXCONN",
+    "2454": "COMP_MEDIATEK",
+    "2308": "COMP_DELTA_ELEC",
+    "2382": "COMP_QUANTA",
+    "6669": "COMP_WIWYNN",
+    "2059": "COMP_KING_SLIDE",
+}
+
+# 內建組合範本（與 Atlas /api/v1/portfolio/presets 完全一致，供離線降級或介面預選）
+BUILTIN_PORTFOLIO_PRESETS: List[Dict[str, Any]] = [
+    {
+        "preset_id": "us_ai_big3",
+        "title_zh": "美股 AI 核心三巨頭 (NVDA / AAPL / MSFT)",
+        "description": "帳面 100% 美國本土巨頭，用於檢視深層台灣/日本/荷蘭間接供應鏈瓶頸曝險。",
+        "holdings": [
+            {"node_id": "COMP_NVIDIA", "symbol": "NVDA", "weight_pct": 40.0},
+            {"node_id": "COMP_APPLE", "symbol": "AAPL", "weight_pct": 30.0},
+            {"node_id": "COMP_MICROSOFT", "symbol": "MSFT", "weight_pct": 30.0},
+        ],
+    },
+    {
+        "preset_id": "phlx_semi_proxy",
+        "title_zh": "費城半導體精選 (NVDA / AVGO / TSM / AMD / ASML / QCOM)",
+        "description": "涵蓋 AI 晶片設計、晶圓代工與微影設備之費半核心配置，檢視上游材料與次系統共同瓶頸。",
+        "holdings": [
+            {"node_id": "COMP_NVIDIA", "symbol": "NVDA", "weight_pct": 20.0},
+            {"node_id": "COMP_BROADCOM", "symbol": "AVGO", "weight_pct": 20.0},
+            {"node_id": "COMP_TSMC", "symbol": "TSM", "weight_pct": 15.0},
+            {"node_id": "COMP_AMD", "symbol": "AMD", "weight_pct": 15.0},
+            {"node_id": "COMP_ASML", "symbol": "ASML", "weight_pct": 15.0},
+            {"node_id": "COMP_QUALCOMM", "symbol": "QCOM", "weight_pct": 15.0},
+        ],
+    },
+    {
+        "preset_id": "taiwan_semi_core",
+        "title_zh": "台灣半導體供應鏈核心 (台積電 / 聯發科 / 鴻海 / 日月光 / 台達電)",
+        "description": "聚焦台灣晶圓代工、IC 設計、AI 伺服器與封測電源核心，檢視對歐美日設備材料之隱藏依賴。",
+        "holdings": [
+            {"node_id": "COMP_TSMC", "symbol": "2330.TW", "weight_pct": 45.0},
+            {"node_id": "COMP_MEDIATEK", "symbol": "2454.TW", "weight_pct": 20.0},
+            {"node_id": "COMP_FOXCONN", "symbol": "2317.TW", "weight_pct": 15.0},
+            {"node_id": "COMP_ASE_GROUP", "symbol": "3711.TW", "weight_pct": 10.0},
+            {"node_id": "COMP_DELTA_ELEC", "symbol": "2308.TW", "weight_pct": 10.0},
+        ],
+    },
+]
+
+_ENTITY_SCOPE_PRIORITY = {
+    "CONSOLIDATED": 3,
+    "BUSINESS_UNIT": 2,
+    "INTERNAL_DIVISION": 1,
+}
+
+_ADVERSE_GEOPOLITICAL_STATUSES = {"EXPORT_CONTROLLED", "ENTITY_LIST"}
+
+
+def _safe_float(val: Any) -> Optional[float]:
+    if val is None or val == "":
+        return None
+    try:
+        f = float(val)
+        return f if (f == f and abs(f) != float("inf")) else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _http_json_request(
+    base_url: str,
+    path: str,
+    method: str = "GET",
+    payload: Optional[Dict[str, Any]] = None,
+    timeout: float = DEFAULT_HTTP_TIMEOUT_SEC,
+) -> Optional[Dict[str, Any]]:
+    """對 Atlas FastAPI 發起短逾時唯讀 HTTP JSON 請求；任何連線/逾時錯誤均回傳 None，絕不拋出中斷系統。"""
+    url = f"{base_url.rstrip('/')}{path}"
+    data_bytes = None
+    headers = {"Accept": "application/json"}
+    if payload is not None:
+        data_bytes = json.dumps(payload).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+
+    req = url_request.Request(url=url, data=data_bytes, headers=headers, method=method)
+    try:
+        with url_request.urlopen(req, timeout=timeout) as resp:
+            if resp.status < 200 or resp.status >= 300:
+                return None
+            raw = resp.read().decode("utf-8", errors="replace")
+            return json.loads(raw)
+    except (url_error.URLError, TimeoutError, OSError, json.JSONDecodeError, ValueError) as exc:
+        logger.debug("Atlas HTTP request failed (%s %s): %s", method, url, exc)
+        return None
+
+
+def _open_atlas_sqlite_readonly(db_path: str) -> Optional[sqlite3.Connection]:
+    """
+    以 SQLite 嚴格唯讀 URI (`mode=ro`) 開啟 Atlas 資料庫。
+    絕不建立檔案、不寫入任何資料，亦不複製資料表至 Personal_Quant_Company。
+    若無活躍非空 WAL 檔，附加 `immutable=1` 以避免在 Atlas 倉庫留下多餘 `-shm`/`-wal` 暫存檔。
+    """
+    if not db_path:
+        return None
+    path_obj = Path(db_path)
+    if not path_obj.is_file():
+        return None
+    try:
+        resolved = path_obj.resolve()
+        posix_path = resolved.as_posix()
+        # Windows 磁碟路徑 (C:/...) 需組裝為 file:///C:/... 並對非 ASCII 路徑字元進行百分比編碼
+        encoded_path = url_parse.quote(posix_path, safe="/:")
+        wal_path = Path(f"{resolved}-wal")
+        has_active_wal = wal_path.is_file() and wal_path.stat().st_size > 0
+        query = "mode=ro" if has_active_wal else "mode=ro&immutable=1"
+        uri = f"file:///{encoded_path.lstrip('/')}?{query}"
+        conn = sqlite3.connect(uri, uri=True, timeout=2.0)
+        conn.row_factory = sqlite3.Row
+        return conn
+    except Exception as exc:
+        logger.debug("Failed to open Atlas SQLite read-only (%s): %s", db_path, exc)
+        return None
+
+
+def _classify_hhi_tier(hhi: float) -> str:
+    if hhi >= 2500.0:
+        return "HIGHLY_CONCENTRATED"
+    if hhi >= 1500.0:
+        return "MODERATELY_CONCENTRATED"
+    return "DIVERSIFIED"
+
+
+def _effective_margin(segment_val: Any, consolidated_val: Any) -> Optional[float]:
+    seg = _safe_float(segment_val)
+    if seg is not None:
+        return seg
+    return _safe_float(consolidated_val)
+
+
+def _load_node_catalog_from_sqlite(db_path: str) -> Dict[str, Dict[str, Any]]:
+    """從 Atlas SQLite (mode=ro) 讀取節點目錄，供 ticker -> node_id 對應使用。"""
+    conn = _open_atlas_sqlite_readonly(db_path)
+    if conn is None:
+        return {}
+    try:
+        rows = conn.execute(
+            """
+            SELECT
+                n.node_id, n.name_zh, n.name_en, n.layer_id,
+                c.ticker, c.headquarters_country, c.entity_scope,
+                c.valuation_scope, c.cyclical_peak_trap, c.geopolitical_status,
+                c.market_cap_usd_bil, c.trailing_pe, c.forward_pe,
+                c.price_52w_position_pct, c.operating_margin_pct,
+                c.segment_operating_margin_pct, c.through_the_cycle_om_pct
+            FROM nodes n
+            JOIN companies c ON n.company_id = c.company_id
+            """
+        ).fetchall()
+        catalog: Dict[str, Dict[str, Any]] = {}
+        for r in rows:
+            catalog[str(r["node_id"])] = dict(r)
+        return catalog
+    except Exception as exc:
+        logger.debug("Atlas node catalog query failed: %s", exc)
+        return {}
+    finally:
+        conn.close()
+
+
+def _load_node_catalog_from_http(
+    base_url: str, timeout: float = DEFAULT_HTTP_TIMEOUT_SEC
+) -> Dict[str, Dict[str, Any]]:
+    """從 Atlas HTTP `/api/v1/valuation/radar` 讀取完整企業節點目錄。"""
+    resp = _http_json_request(
+        base_url, "/api/v1/valuation/radar?pure_play_only=false", timeout=timeout
+    )
+    if not resp or resp.get("status") != "success":
+        return {}
+    catalog: Dict[str, Dict[str, Any]] = {}
+    for item in resp.get("data") or []:
+        nid = str(item.get("node_id") or "").strip()
+        if nid:
+            catalog[nid] = item
+    return catalog
+
+
+def _build_ticker_lookup(catalog: Dict[str, Dict[str, Any]]) -> Dict[str, str]:
+    """依優先序 (CONSOLIDATED > BUSINESS_UNIT > INTERNAL_DIVISION) 建立大寫 ticker -> node_id 對照表。"""
+    lookup: Dict[str, Tuple[int, str]] = {}
+    for nid, info in catalog.items():
+        raw_ticker = str(info.get("ticker") or "").strip().upper()
+        if not raw_ticker or raw_ticker == "PRIVATE":
+            continue
+        scope = str(info.get("entity_scope") or "CONSOLIDATED").upper()
+        priority = _ENTITY_SCOPE_PRIORITY.get(scope, 0)
+        prev = lookup.get(raw_ticker)
+        if prev is None or priority > prev[0] or (priority == prev[0] and nid < prev[1]):
+            lookup[raw_ticker] = (priority, nid)
+    return {t: pair[1] for t, pair in lookup.items()}
+
+
+def parse_watchlist_input(raw_text: str) -> List[Dict[str, Any]]:
+    """
+    解析使用者輸入之衛星持股觀察清單，支援兩種格式：
+    - 等權格式：'NVDA, TSM, ASML, AVGO'
+    - 指定權重格式：'NVDA:40, TSM:30, ASML:20, AVGO:10' (或使用 = 分隔)
+    """
+    if not raw_text or not raw_text.strip():
+        return []
+    tokens = [tok.strip() for tok in re.split(r"[,;\n\r]+", raw_text) if tok.strip()]
+    parsed: List[Dict[str, Any]] = []
+    for tok in tokens:
+        if ":" in tok or "=" in tok:
+            sep = ":" if ":" in tok else "="
+            sym_part, weight_part = tok.split(sep, 1)
+            sym = sym_part.strip().upper()
+            w = _safe_float(weight_part.strip().rstrip("%"))
+            if sym and w is not None and w > 0:
+                parsed.append({"symbol": sym, "weight": w, "sec_type": "STK"})
+        else:
+            sym = tok.strip().upper()
+            if sym:
+                parsed.append({"symbol": sym, "weight": 1.0, "sec_type": "STK"})
+    return parsed
+
+
+def is_non_supply_chain_macro_asset(symbol: str, sec_type: str = "") -> bool:
+    """判斷標的是否屬於應排除之總經期貨、外匯、公債或指數 ETF。"""
+    st_upper = str(sec_type or "").strip().upper()
+    if st_upper and st_upper not in ("STK", "EQUITY", "STOCK"):
+        return True
+    raw = str(symbol or "").strip().upper()
+    if not raw:
+        return True
+    if raw.startswith("/"):
+        return True
+    clean = raw.lstrip("/")
+    return clean in NON_SUPPLY_CHAIN_EXCLUSIONS
+
+
+def map_holdings_to_atlas_nodes(
+    holdings: Sequence[Dict[str, Any]],
+    catalog: Dict[str, Dict[str, Any]],
+) -> Dict[str, Any]:
+    """
+    將原始部位/觀察清單嚴格映射至 Atlas 實體供應鏈節點：
+    - 排除總經期貨/債券/寬基 ETF（不得硬塞進供應鏈 X-Ray）
+    - 處理美股 ADR (如 TSM -> COMP_TSMC, ASML -> COMP_ASML) 與重複節點合併
+    - 精確揭露「已覆蓋部位 % vs 未覆蓋資產 %」
+    """
+    ticker_lookup = _build_ticker_lookup(catalog)
+    total_weight = 0.0
+    covered_weight = 0.0
+    merged_by_node: Dict[str, Dict[str, Any]] = {}
+    excluded_macro: List[Dict[str, Any]] = []
+    unmatched_equities: List[Dict[str, Any]] = []
+    mapping_notes: List[str] = []
+
+    for item in holdings:
+        raw_sym = str(item.get("symbol") or item.get("ticker") or item.get("node_id") or "").strip()
+        sec_type = str(item.get("sec_type") or "").strip().upper()
+        weight_val = _safe_float(
+            item.get("weight_pct")
+            if item.get("weight_pct") is not None
+            else (item.get("weight") if item.get("weight") is not None else item.get("market_value"))
+        )
+        if not raw_sym or weight_val is None or weight_val <= 0:
+            continue
+
+        total_weight += weight_val
+        sym_upper = raw_sym.upper()
+
+        # 1. 若直接傳入合法的 COMP_* node_id，直接採用
+        if sym_upper in catalog:
+            resolved_node_id = sym_upper
+        else:
+            # 2. 排除期貨、外匯、債券與寬基/板塊 ETF
+            if is_non_supply_chain_macro_asset(sym_upper, sec_type):
+                excluded_macro.append(
+                    {
+                        "symbol": raw_sym,
+                        "sec_type": sec_type or "MACRO",
+                        "raw_weight": weight_val,
+                        "reason": "總經期貨/外匯/公債或指數 ETF，非半導體實體供應鏈個股",
+                    }
+                )
+                continue
+
+            # 3. 優先走 ADR / 明確主實體映射，再走資料庫精確代碼映射
+            resolved_node_id = None
+            alias_target = US_ADR_AND_ALIAS_TO_NODE.get(sym_upper)
+            if alias_target and alias_target in catalog:
+                resolved_node_id = alias_target
+                db_ticker = catalog[alias_target].get("ticker")
+                if db_ticker and str(db_ticker).upper() != sym_upper:
+                    mapping_notes.append(f"{sym_upper} → {alias_target} ({db_ticker})")
+                elif sym_upper == "AAPL":
+                    mapping_notes.append("AAPL → COMP_APPLE (整機主體去重)")
+                elif sym_upper == "005930.KS":
+                    mapping_notes.append("005930.KS → COMP_SAMSUNG_MEMORY (記憶體主體預設)")
+            elif sym_upper in ticker_lookup:
+                resolved_node_id = ticker_lookup[sym_upper]
+
+        if not resolved_node_id or resolved_node_id not in catalog:
+            unmatched_equities.append(
+                {
+                    "symbol": raw_sym,
+                    "sec_type": sec_type or "STK",
+                    "raw_weight": weight_val,
+                    "reason": "未收錄於 Atlas 101 家半導體/AI 硬體實體供應鏈節點",
+                }
+            )
+            continue
+
+        covered_weight += weight_val
+        node_info = catalog[resolved_node_id]
+        if resolved_node_id not in merged_by_node:
+            merged_by_node[resolved_node_id] = {
+                "node_id": resolved_node_id,
+                "name_zh": node_info.get("name_zh") or resolved_node_id,
+                "ticker": node_info.get("ticker") or sym_upper,
+                "headquarters_country": node_info.get("headquarters_country") or "UNKNOWN",
+                "raw_weight": 0.0,
+                "source_symbols": [],
+            }
+        merged_by_node[resolved_node_id]["raw_weight"] += weight_val
+        if sym_upper not in merged_by_node[resolved_node_id]["source_symbols"]:
+            merged_by_node[resolved_node_id]["source_symbols"].append(sym_upper)
+
+    if total_weight <= 0:
+        return {
+            "total_input_weight": 0.0,
+            "covered_weight": 0.0,
+            "covered_pct": 0.0,
+            "uncovered_weight": 0.0,
+            "uncovered_pct": 0.0,
+            "mapped_holdings": [],
+            "excluded_non_supply_chain": excluded_macro,
+            "unmatched_equities": unmatched_equities,
+            "mapping_notes": mapping_notes,
+        }
+
+    covered_pct = round((covered_weight / total_weight) * 100.0, 2)
+    uncovered_weight = max(0.0, total_weight - covered_weight)
+    uncovered_pct = round(100.0 - covered_pct, 2)
+
+    mapped_holdings: List[Dict[str, Any]] = []
+    if covered_weight > 0:
+        for entry in merged_by_node.values():
+            norm_pct = round((entry["raw_weight"] / covered_weight) * 100.0, 4)
+            mapped_holdings.append(
+                {
+                    **entry,
+                    "weight_pct": norm_pct,
+                    "portfolio_share_pct": round((entry["raw_weight"] / total_weight) * 100.0, 2),
+                }
+            )
+        mapped_holdings.sort(key=lambda x: (-x["weight_pct"], x["node_id"]))
+
+    return {
+        "total_input_weight": round(total_weight, 4),
+        "covered_weight": round(covered_weight, 4),
+        "covered_pct": covered_pct,
+        "uncovered_weight": round(uncovered_weight, 4),
+        "uncovered_pct": uncovered_pct,
+        "mapped_holdings": mapped_holdings,
+        "excluded_non_supply_chain": excluded_macro,
+        "unmatched_equities": unmatched_equities,
+        "mapping_notes": sorted(set(mapping_notes)),
+    }
+
+
+def read_account_tracked_assets_readonly(
+    daemon_status_path: Optional[str] = None,
+) -> List[Dict[str, Any]]:
+    """
+    嚴格唯讀讀取本機 `daemon_status.json` 中自動交易系統追蹤資產清單（絕不開啟 IBKR Socket）。
+    回傳標準化清單供覆蓋率診斷使用。
+    """
+    if daemon_status_path is None:
+        project_root = Path(__file__).resolve().parent.parent
+        daemon_status_path = str(project_root / "daemon_status.json")
+    path_obj = Path(daemon_status_path)
+    if not path_obj.is_file():
+        return []
+    try:
+        with path_obj.open("r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        regimes = data.get("asset_regimes") or {}
+        if not isinstance(regimes, dict):
+            return []
+        assets: List[Dict[str, Any]] = []
+        for sym in regimes.keys():
+            sym_str = str(sym).strip()
+            if not sym_str:
+                continue
+            sec_type = "FUT" if sym_str.startswith("/") else "STK"
+            assets.append({"symbol": sym_str, "weight": 1.0, "sec_type": sec_type})
+        return assets
+    except Exception as exc:
+        logger.debug("Read daemon_status.json failed: %s", exc)
+        return []
+
+
+def _summarize_restrictions_rows(rows: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
+    by_pair: Dict[str, int] = {}
+    node_hits: Dict[str, Dict[str, Any]] = {}
+    for r in rows:
+        reg = str(r.get("regulating_country") or "UNKNOWN")
+        tgt = str(r.get("target_country") or "UNKNOWN")
+        pair_key = f"{reg}→{tgt}"
+        by_pair[pair_key] = by_pair.get(pair_key, 0) + 1
+
+        nid = str(r.get("node_id") or "")
+        if nid:
+            if nid not in node_hits:
+                node_hits[nid] = {
+                    "node_id": nid,
+                    "name_zh": r.get("node_name_zh") or r.get("name_zh") or nid,
+                    "count": 0,
+                    "latest_date": str(r.get("effective_date") or ""),
+                    "sample_rule": str(r.get("rule_name") or ""),
+                }
+            node_hits[nid]["count"] += 1
+            eff = str(r.get("effective_date") or "")
+            if eff > node_hits[nid]["latest_date"]:
+                node_hits[nid]["latest_date"] = eff
+                node_hits[nid]["sample_rule"] = str(r.get("rule_name") or "")
+
+    top_nodes = sorted(
+        node_hits.values(),
+        key=lambda x: (-x["count"], x["node_id"]),
+    )[:6]
+
+    return {
+        "total_count": len(rows),
+        "by_corridor": dict(sorted(by_pair.items(), key=lambda kv: (-kv[1], kv[0]))),
+        "top_restricted_nodes": top_nodes,
+    }
+
+
+def _build_briefing_from_http(
+    base_url: str,
+    timeout: float,
+    top_n_bottlenecks: int,
+) -> Optional[Dict[str, Any]]:
+    health = _http_json_request(base_url, "/api/v1/health", timeout=timeout)
+    if not health or health.get("status") != "ok":
+        return None
+
+    radar_resp = _http_json_request(
+        base_url, "/api/v1/valuation/radar?pure_play_only=false", timeout=timeout
+    )
+    sys_resp = _http_json_request(
+        base_url,
+        "/api/v1/simulate/systemic-risk?shock_pct=50&duration_days=90&max_depth=5&margin_basis=ttm",
+        timeout=timeout,
+    )
+    rest_resp = _http_json_request(base_url, "/api/v1/restrictions", timeout=timeout)
+
+    if not radar_resp or radar_resp.get("status") != "success":
+        return None
+    if not sys_resp or sys_resp.get("status") != "success":
+        return None
+
+    radar_rows = radar_resp.get("data") or []
+    radar_summary = radar_resp.get("summary") or {}
+    sys_rows = sys_resp.get("data") or []
+    rest_rows = (rest_resp or {}).get("data") or []
+
+    radar_by_id = {str(r.get("node_id")): r for r in radar_rows if r.get("node_id")}
+
+    # 1. Top N 系統性實體瓶頸（共單調 Ghosh 90d/50% 外溢 VAaR）
+    top_bottlenecks: List[Dict[str, Any]] = []
+    for entry in sys_rows[:top_n_bottlenecks]:
+        nid = str(entry.get("node_id") or "")
+        meta = radar_by_id.get(nid, {})
+        top_bottlenecks.append(
+            {
+                "node_id": nid,
+                "name_zh": entry.get("name_zh") or meta.get("name_zh") or nid,
+                "ticker": meta.get("ticker") or "-",
+                "layer_id": entry.get("layer_id") or meta.get("layer_id"),
+                "spillover_value_added_loss_bil": _safe_float(
+                    entry.get("spillover_value_added_loss_bil")
+                ),
+                "systemic_value_added_loss_bil": _safe_float(
+                    entry.get("systemic_value_added_loss_bil")
+                ),
+                "downstream_affected_count": int(entry.get("downstream_affected_count") or 0),
+                "ghosh_linear_multiplier": _safe_float(entry.get("ghosh_linear_multiplier")),
+                "metric_type": "ghosh_spillover_vaar",
+            }
+        )
+
+    # 2. 景氣高點低本益比陷阱 (嚴格區分 STANDALONE_EQUITY vs PARENT_EQUITY)
+    standalone_traps: List[Dict[str, Any]] = []
+    parent_traps_count = 0
+    standalone_with_52w: List[Dict[str, Any]] = []
+    export_controlled_count = 0
+    entity_list_count = 0
+
+    for r in radar_rows:
+        geo = str(r.get("geopolitical_status") or "").upper()
+        if geo == "EXPORT_CONTROLLED":
+            export_controlled_count += 1
+        elif geo == "ENTITY_LIST":
+            entity_list_count += 1
+
+        scope = str(r.get("valuation_scope") or "").upper()
+        is_trap = bool(r.get("cyclical_peak_trap"))
+        if is_trap:
+            if scope == "STANDALONE_EQUITY":
+                standalone_traps.append(
+                    {
+                        "node_id": r.get("node_id"),
+                        "name_zh": r.get("name_zh"),
+                        "ticker": r.get("ticker") or "-",
+                        "market_cap_usd_bil": _safe_float(r.get("market_cap_usd_bil")),
+                        "trailing_pe": _safe_float(r.get("trailing_pe")),
+                        "forward_pe": _safe_float(r.get("forward_pe")),
+                        "price_52w_position_pct": _safe_float(r.get("price_52w_position_pct")),
+                        "effective_operating_margin_pct": _safe_float(
+                            r.get("effective_operating_margin_pct")
+                        ),
+                        "through_the_cycle_om_pct": _safe_float(r.get("through_the_cycle_om_pct")),
+                        "spillover_value_added_loss_bil": _safe_float(
+                            r.get("spillover_value_added_loss_bil")
+                        ),
+                        "geopolitical_status": geo or "CLEAN",
+                    }
+                )
+            else:
+                parent_traps_count += 1
+
+        pos_52w = _safe_float(r.get("price_52w_position_pct"))
+        if scope == "STANDALONE_EQUITY" and pos_52w is not None:
+            standalone_with_52w.append(
+                {
+                    "node_id": r.get("node_id"),
+                    "name_zh": r.get("name_zh"),
+                    "ticker": r.get("ticker") or "-",
+                    "price_52w_position_pct": pos_52w,
+                    "forward_pe": _safe_float(r.get("forward_pe")),
+                    "cyclical_peak_trap": is_trap,
+                }
+            )
+
+    standalone_traps.sort(
+        key=lambda x: (
+            -(x["market_cap_usd_bil"] if x["market_cap_usd_bil"] is not None else -1.0),
+            str(x["node_id"]),
+        )
+    )
+    standalone_with_52w.sort(key=lambda x: (-x["price_52w_position_pct"], str(x["node_id"])))
+
+    db_meta = health.get("database") or {}
+    as_of_date = radar_summary.get("as_of_date") or "N/A"
+
+    return {
+        "available": True,
+        "source_mode": "http_live",
+        "source_label": "Atlas Live HTTP API (共單調 Ghosh 引擎即時計算)",
+        "as_of_date": as_of_date,
+        "universe_stats": {
+            "total_nodes": int(db_meta.get("nodes") or len(radar_rows)),
+            "total_edges": int(db_meta.get("edges") or 0),
+            "pure_play_count": int(radar_summary.get("pure_play_count") or len(standalone_with_52w)),
+            "cyclical_trap_standalone_count": len(standalone_traps),
+            "cyclical_trap_parent_count": parent_traps_count,
+            "export_controlled_nodes_count": export_controlled_count,
+            "entity_list_nodes_count": entity_list_count,
+            "restrictions_count": len(rest_rows),
+        },
+        "top_bottlenecks": top_bottlenecks,
+        "cyclical_peak_traps": standalone_traps,
+        "valuation_extremes": {
+            "high_52w": standalone_with_52w[:3],
+            "low_52w": list(reversed(standalone_with_52w[-3:])) if len(standalone_with_52w) >= 3 else [],
+        },
+        "restrictions_summary": _summarize_restrictions_rows(rest_rows),
+        "caveat": (
+            f"數據取自 Atlas Live API（財報/估值基準時間：{as_of_date}）；"
+            "瓶頸外溢損失為 50% 產能衝擊 × 90 天 TTM 口徑之共單調 Ghosh 模擬估計。"
+        ),
+    }
+
+
+def _build_briefing_from_sqlite_readonly(
+    db_path: str,
+    top_n_bottlenecks: int,
+) -> Optional[Dict[str, Any]]:
+    """
+    Atlas FastAPI 未啟動時之嚴格唯讀 SQLite (`mode=ro`) 降級快照：
+    只讀既有欄位（估值、cyclical_peak_trap、跨週期營益率、出口管制、單一獨家邊結構），
+    絕不複製表、絕不重寫 Ghosh 模擬器。
+    """
+    conn = _open_atlas_sqlite_readonly(db_path)
+    if conn is None:
+        return None
+    try:
+        cur = conn.cursor()
+        total_nodes = int(cur.execute("SELECT COUNT(*) FROM nodes").fetchone()[0])
+        total_edges = int(cur.execute("SELECT COUNT(*) FROM edges").fetchone()[0])
+        latest_row = cur.execute(
+            "SELECT MAX(fetched_at) FROM companies WHERE fetched_at IS NOT NULL"
+        ).fetchone()
+        as_of_date = str(latest_row[0]) if (latest_row and latest_row[0]) else "N/A"
+
+        comp_rows = [
+            dict(r)
+            for r in cur.execute(
+                """
+                SELECT
+                    n.node_id, n.name_zh, n.layer_id,
+                    c.ticker, c.headquarters_country, c.market_cap_usd_bil,
+                    c.operating_margin_pct, c.segment_operating_margin_pct,
+                    c.through_the_cycle_om_pct, c.trailing_pe, c.forward_pe,
+                    c.price_52w_position_pct, c.valuation_scope,
+                    c.cyclical_peak_trap, c.geopolitical_status
+                FROM nodes n
+                JOIN companies c ON n.company_id = c.company_id
+                """
+            ).fetchall()
+        ]
+
+        # 單一獨家瓶頸結構代理（嚴格標註為結構邊數，不偽裝為 Ghosh VAaR）
+        edge_rows = [
+            dict(r)
+            for r in cur.execute(
+                """
+                SELECT
+                    e.source_node_id AS node_id,
+                    n.name_zh,
+                    n.layer_id,
+                    c.ticker,
+                    COUNT(*) AS total_out_edges,
+                    SUM(CASE WHEN e.is_single_source = 1 THEN 1 ELSE 0 END) AS single_source_edges,
+                    COUNT(DISTINCT e.target_node_id) AS direct_downstream_count
+                FROM edges e
+                JOIN nodes n ON e.source_node_id = n.node_id
+                LEFT JOIN companies c ON n.company_id = c.company_id
+                GROUP BY e.source_node_id
+                ORDER BY single_source_edges DESC, total_out_edges DESC, e.source_node_id ASC
+                LIMIT ?
+                """,
+                (int(top_n_bottlenecks),),
+            ).fetchall()
+        ]
+
+        rest_rows = [
+            dict(r)
+            for r in cur.execute(
+                """
+                SELECT
+                    g.restriction_id, g.regulating_country, g.target_country,
+                    g.node_id, n.name_zh AS node_name_zh, g.rule_name, g.effective_date
+                FROM geopolitical_restrictions g
+                LEFT JOIN nodes n ON g.node_id = n.node_id
+                """
+            ).fetchall()
+        ]
+
+        top_bottlenecks = [
+            {
+                "node_id": r["node_id"],
+                "name_zh": r["name_zh"] or r["node_id"],
+                "ticker": r["ticker"] or "-",
+                "layer_id": r["layer_id"],
+                "single_source_edges": int(r["single_source_edges"] or 0),
+                "total_out_edges": int(r["total_out_edges"] or 0),
+                "direct_downstream_count": int(r["direct_downstream_count"] or 0),
+                "metric_type": "single_source_degree_proxy",
+            }
+            for r in edge_rows
+        ]
+
+        standalone_traps: List[Dict[str, Any]] = []
+        parent_traps_count = 0
+        standalone_with_52w: List[Dict[str, Any]] = []
+        pure_play_count = 0
+        export_controlled_count = 0
+        entity_list_count = 0
+
+        for r in comp_rows:
+            geo = str(r.get("geopolitical_status") or "").upper()
+            if geo == "EXPORT_CONTROLLED":
+                export_controlled_count += 1
+            elif geo == "ENTITY_LIST":
+                entity_list_count += 1
+            scope = str(r.get("valuation_scope") or "").upper()
+            if scope == "STANDALONE_EQUITY":
+                pure_play_count += 1
+            is_trap = bool(r.get("cyclical_peak_trap"))
+            eff_om = _effective_margin(
+                r.get("segment_operating_margin_pct"), r.get("operating_margin_pct")
+            )
+            ttc_om = _safe_float(r.get("through_the_cycle_om_pct"))
+
+            if is_trap:
+                if scope == "STANDALONE_EQUITY":
+                    standalone_traps.append(
+                        {
+                            "node_id": r["node_id"],
+                            "name_zh": r["name_zh"],
+                            "ticker": r.get("ticker") or "-",
+                            "market_cap_usd_bil": _safe_float(r.get("market_cap_usd_bil")),
+                            "trailing_pe": _safe_float(r.get("trailing_pe")),
+                            "forward_pe": _safe_float(r.get("forward_pe")),
+                            "price_52w_position_pct": _safe_float(r.get("price_52w_position_pct")),
+                            "effective_operating_margin_pct": eff_om,
+                            "through_the_cycle_om_pct": ttc_om,
+                            "spillover_value_added_loss_bil": None,
+                            "geopolitical_status": geo or "CLEAN",
+                        }
+                    )
+                else:
+                    parent_traps_count += 1
+
+            pos_52w = _safe_float(r.get("price_52w_position_pct"))
+            if scope == "STANDALONE_EQUITY" and pos_52w is not None:
+                standalone_with_52w.append(
+                    {
+                        "node_id": r["node_id"],
+                        "name_zh": r["name_zh"],
+                        "ticker": r.get("ticker") or "-",
+                        "price_52w_position_pct": pos_52w,
+                        "forward_pe": _safe_float(r.get("forward_pe")),
+                        "cyclical_peak_trap": is_trap,
+                    }
+                )
+
+        standalone_traps.sort(
+            key=lambda x: (
+                -(x["market_cap_usd_bil"] if x["market_cap_usd_bil"] is not None else -1.0),
+                str(x["node_id"]),
+            )
+        )
+        standalone_with_52w.sort(key=lambda x: (-x["price_52w_position_pct"], str(x["node_id"])))
+
+        return {
+            "available": True,
+            "source_mode": "sqlite_readonly_fallback",
+            "source_label": "Atlas SQLite 唯讀快照 (FastAPI 離線降級模式)",
+            "as_of_date": as_of_date,
+            "universe_stats": {
+                "total_nodes": total_nodes,
+                "total_edges": total_edges,
+                "pure_play_count": pure_play_count,
+                "cyclical_trap_standalone_count": len(standalone_traps),
+                "cyclical_trap_parent_count": parent_traps_count,
+                "export_controlled_nodes_count": export_controlled_count,
+                "entity_list_nodes_count": entity_list_count,
+                "restrictions_count": len(rest_rows),
+            },
+            "top_bottlenecks": top_bottlenecks,
+            "cyclical_peak_traps": standalone_traps,
+            "valuation_extremes": {
+                "high_52w": standalone_with_52w[:3],
+                "low_52w": list(reversed(standalone_with_52w[-3:])) if len(standalone_with_52w) >= 3 else [],
+            },
+            "restrictions_summary": _summarize_restrictions_rows(rest_rows),
+            "caveat": (
+                f"Atlas FastAPI ({DEFAULT_ATLAS_API_URL}) 目前未啟動，改以 SQLite `mode=ro` 唯讀快照"
+                f"（財報/估值基準時間：{as_of_date}）；不含即時共單調 Ghosh 外溢 VAaR 模擬，"
+                "瓶頸排行改以實體單一獨家供應邊數 (`is_single_source`) 作為結構代理。"
+            ),
+        }
+    except Exception as exc:
+        logger.warning("Atlas SQLite read-only fallback failed: %s", exc)
+        return None
+    finally:
+        conn.close()
+
+
+def fetch_supply_chain_briefing(
+    api_base_url: str = DEFAULT_ATLAS_API_URL,
+    db_path: str = DEFAULT_ATLAS_DB_PATH,
+    timeout: float = DEFAULT_HTTP_TIMEOUT_SEC,
+    allow_sqlite_fallback: bool = True,
+    top_n_bottlenecks: int = 5,
+) -> Dict[str, Any]:
+    """
+    核心唯讀研究簡報抓取入口：
+    1. 優先呼叫 Atlas HTTP REST API (timeout=2.5s)
+    2. 離線時（若 allow_sqlite_fallback=True）以 SQLite `mode=ro` 讀取 atlas.db 落地欄位
+    3. 皆不可用時優雅回傳 available=False，絕不拋出例外
+    """
+    live = _build_briefing_from_http(api_base_url, timeout, top_n_bottlenecks)
+    if live is not None:
+        return live
+
+    if allow_sqlite_fallback:
+        fallback = _build_briefing_from_sqlite_readonly(db_path, top_n_bottlenecks)
+        if fallback is not None:
+            return fallback
+
+    return {
+        "available": False,
+        "source_mode": "offline",
+        "source_label": "Atlas 離線 (API 未啟動且無本機唯讀資料庫)",
+        "as_of_date": None,
+        "universe_stats": {},
+        "top_bottlenecks": [],
+        "cyclical_peak_traps": [],
+        "valuation_extremes": {"high_52w": [], "low_52w": []},
+        "restrictions_summary": {"total_count": 0, "by_corridor": {}, "top_restricted_nodes": []},
+        "caveat": "Tech_Supply_Chain_Atlas 目前離線，本次研報略過供應鏈實證章節。",
+    }
+
+
+def _direct_dependency_snapshot_from_sqlite(
+    db_path: str,
+    mapped_holdings: Sequence[Dict[str, Any]],
+) -> Optional[Dict[str, Any]]:
+    """
+    Atlas HTTP 離線時之唯讀直連依賴診斷（不重寫多階 Ghosh 模擬）：
+    計算已覆蓋持股之精確 HHI、帳面國別權重、共享 1-hop 單一獨家上游供應商，以及景氣高點陷阱持股標記。
+    """
+    conn = _open_atlas_sqlite_readonly(db_path)
+    if conn is None or not mapped_holdings:
+        return None
+    try:
+        cur = conn.cursor()
+        holding_ids = [h["node_id"] for h in mapped_holdings]
+        holding_set = set(holding_ids)
+        weight_map = {h["node_id"]: float(h["weight_pct"]) for h in mapped_holdings}
+
+        # 1. 精確 HHI 與帳面國別
+        hhi = round(sum(w * w for w in weight_map.values()), 2)
+        surface_country_acc: Dict[str, Tuple[float, int]] = {}
+        for h in mapped_holdings:
+            c = str(h.get("headquarters_country") or "UNKNOWN")
+            prev_w, prev_n = surface_country_acc.get(c, (0.0, 0))
+            surface_country_acc[c] = (prev_w + float(h["weight_pct"]), prev_n + 1)
+
+        surface_countries = [
+            {"country": c, "weight_pct": round(w, 2), "holding_count": n}
+            for c, (w, n) in sorted(surface_country_acc.items(), key=lambda kv: (-kv[1][0], kv[0]))
+        ]
+
+        # 2. 查詢 1-hop 直接上游單一獨家供應商 (排除直接持股本身)
+        placeholders = ",".join("?" for _ in holding_ids)
+        rows = cur.execute(
+            f"""
+            SELECT
+                e.source_node_id,
+                src.name_zh AS source_name_zh,
+                sc.ticker AS source_ticker,
+                sc.headquarters_country AS source_country,
+                e.target_node_id,
+                e.dependency_weight,
+                e.is_single_source
+            FROM edges e
+            JOIN nodes src ON e.source_node_id = src.node_id
+            LEFT JOIN companies sc ON src.company_id = sc.company_id
+            WHERE e.target_node_id IN ({placeholders})
+              AND e.is_single_source = 1
+            """,
+            tuple(holding_ids),
+        ).fetchall()
+
+        direct_upstream_map: Dict[str, Dict[str, Any]] = {}
+        for r in rows:
+            src_id = str(r["source_node_id"])
+            tgt_id = str(r["target_node_id"])
+            if src_id in holding_set:
+                continue
+            if src_id not in direct_upstream_map:
+                direct_upstream_map[src_id] = {
+                    "node_id": src_id,
+                    "name_zh": r["source_name_zh"] or src_id,
+                    "ticker": r["source_ticker"] or "-",
+                    "headquarters_country": r["source_country"] or "UNKNOWN",
+                    "affected_holdings": set(),
+                    "exposed_weight_pct": 0.0,
+                    "is_single_source_chokepoint": True,
+                }
+            if tgt_id not in direct_upstream_map[src_id]["affected_holdings"]:
+                direct_upstream_map[src_id]["affected_holdings"].add(tgt_id)
+                direct_upstream_map[src_id]["exposed_weight_pct"] += weight_map.get(tgt_id, 0.0)
+
+        direct_single_source_upstreams = sorted(
+            [
+                {
+                    "node_id": v["node_id"],
+                    "name_zh": v["name_zh"],
+                    "ticker": v["ticker"],
+                    "headquarters_country": v["headquarters_country"],
+                    "affected_holdings_count": len(v["affected_holdings"]),
+                    "exposed_weight_pct": round(v["exposed_weight_pct"], 2),
+                    "is_single_source_chokepoint": True,
+                }
+                for v in direct_upstream_map.values()
+            ],
+            key=lambda x: (-x["exposed_weight_pct"], -x["affected_holdings_count"], x["node_id"]),
+        )[:5]
+
+        # 3. 直接持股之景氣高點與出口管制檢查
+        h_rows = cur.execute(
+            f"""
+            SELECT n.node_id, n.name_zh, c.ticker, c.valuation_scope,
+                   c.cyclical_peak_trap, c.geopolitical_status
+            FROM nodes n
+            JOIN companies c ON n.company_id = c.company_id
+            WHERE n.node_id IN ({placeholders})
+            """,
+            tuple(holding_ids),
+        ).fetchall()
+        holding_flags = [
+            {
+                "node_id": r["node_id"],
+                "name_zh": r["name_zh"],
+                "ticker": r["ticker"] or "-",
+                "valuation_scope": r["valuation_scope"],
+                "cyclical_peak_trap": bool(r["cyclical_peak_trap"]),
+                "geopolitical_status": str(r["geopolitical_status"] or "CLEAN").upper(),
+            }
+            for r in h_rows
+            if bool(r["cyclical_peak_trap"])
+            or str(r["geopolitical_status"] or "CLEAN").upper() in _ADVERSE_GEOPOLITICAL_STATUSES
+        ]
+
+        return {
+            "portfolio_hhi": hhi,
+            "portfolio_hhi_tier": _classify_hhi_tier(hhi),
+            "surface_country_exposure": surface_countries,
+            "lookthrough_country_exposure": [],
+            "hidden_chokepoints": direct_single_source_upstreams,
+            "holding_risk_flags": holding_flags,
+        }
+    except Exception as exc:
+        logger.debug("Direct dependency SQLite snapshot failed: %s", exc)
+        return None
+    finally:
+        conn.close()
+
+
+def run_supply_chain_xray(
+    holdings: Optional[Sequence[Dict[str, Any]]] = None,
+    preset_id: Optional[str] = None,
+    api_base_url: str = DEFAULT_ATLAS_API_URL,
+    db_path: str = DEFAULT_ATLAS_DB_PATH,
+    timeout: float = DEFAULT_HTTP_TIMEOUT_SEC,
+    allow_sqlite_fallback: bool = True,
+) -> Dict[str, Any]:
+    """
+    對指定持股清單或 Atlas 預設組合執行唯讀供應鏈物理斷鏈 X-Ray（附嚴格覆蓋率揭露）：
+    - 優先透過 HTTP 取得完整節點目錄並呼叫 POST /api/v1/portfolio/xray（多階共單調 Ghosh 穿透）
+    - 若 Atlas FastAPI 離線，改以 SQLite `mode=ro` 提供 1-hop 直接單一獨家供應商與 HHI 結構診斷
+    - 若覆蓋率為 0%（例如純總經期貨/債券帳戶），嚴格揭露 0% 覆蓋，絕不硬塞或捏造結果
+    """
+    preset_label = None
+    raw_holdings: List[Dict[str, Any]] = []
+    if preset_id:
+        matched_preset = next(
+            (p for p in BUILTIN_PORTFOLIO_PRESETS if p["preset_id"] == preset_id), None
+        )
+        if matched_preset:
+            preset_label = matched_preset["title_zh"]
+            raw_holdings = [
+                {"node_id": h["node_id"], "symbol": h["symbol"], "weight_pct": h["weight_pct"], "sec_type": "STK"}
+                for h in matched_preset["holdings"]
+            ]
+    elif holdings:
+        raw_holdings = list(holdings)
+
+    # 先取得節點目錄（HTTP 優先，離線 fallback SQLite）
+    catalog = _load_node_catalog_from_http(api_base_url, timeout=timeout)
+    http_catalog_ok = bool(catalog)
+    if not catalog and allow_sqlite_fallback:
+        catalog = _load_node_catalog_from_sqlite(db_path)
+
+    if not catalog:
+        return {
+            "available": False,
+            "executed": False,
+            "source_mode": "offline",
+            "preset_label": preset_label,
+            "coverage": {},
+            "xray_data": None,
+            "caveat": "Atlas 節點目錄無法讀取，本次略過物理斷鏈 X-Ray。",
+        }
+
+    coverage = map_holdings_to_atlas_nodes(raw_holdings, catalog)
+    mapped_holdings = coverage["mapped_holdings"]
+
+    if not mapped_holdings:
+        return {
+            "available": True,
+            "executed": False,
+            "source_mode": "http_live" if http_catalog_ok else "sqlite_readonly_fallback",
+            "preset_label": preset_label,
+            "coverage": coverage,
+            "xray_data": None,
+            "caveat": (
+                f"供應鏈覆蓋率為 0.0%（未覆蓋非供應鏈/未收錄資產 {coverage['uncovered_pct']:.2f}%），"
+                "嚴格遵守口徑規範，不對非半導體總經期貨/債券執行物理斷鏈 X-Ray。"
+            ),
+        }
+
+    # 1. 優先呼叫 Atlas Live POST /api/v1/portfolio/xray
+    if http_catalog_ok:
+        req_payload = {
+            "holdings": [
+                {"node_id": h["node_id"], "weight_pct": h["weight_pct"]}
+                for h in mapped_holdings
+            ],
+            "shock_magnitude_pct": 50.0,
+            "duration_days": 90,
+            "max_depth": 5,
+            "margin_basis": "ttm",
+        }
+        xray_resp = _http_json_request(
+            api_base_url,
+            "/api/v1/portfolio/xray",
+            method="POST",
+            payload=req_payload,
+            timeout=timeout,
+        )
+        if xray_resp and xray_resp.get("status") == "success" and xray_resp.get("data"):
+            data = xray_resp["data"]
+            http_holding_flags = []
+            for h in mapped_holdings:
+                meta = catalog.get(h["node_id"], {})
+                is_trap = bool(meta.get("cyclical_peak_trap"))
+                geo = str(meta.get("geopolitical_status") or "CLEAN").upper()
+                if is_trap or geo in _ADVERSE_GEOPOLITICAL_STATUSES:
+                    http_holding_flags.append(
+                        {
+                            "node_id": h["node_id"],
+                            "name_zh": h["name_zh"],
+                            "ticker": h["ticker"],
+                            "valuation_scope": meta.get("valuation_scope"),
+                            "cyclical_peak_trap": is_trap,
+                            "geopolitical_status": geo,
+                        }
+                    )
+            return {
+                "available": True,
+                "executed": True,
+                "source_mode": "http_live",
+                "preset_label": preset_label,
+                "coverage": coverage,
+                "xray_data": {
+                    "portfolio_hhi": data.get("portfolio_hhi"),
+                    "portfolio_hhi_tier": data.get("portfolio_hhi_tier"),
+                    "surface_country_exposure": data.get("surface_country_exposure") or [],
+                    "lookthrough_country_exposure": (
+                        data.get("lookthrough_country_exposure") or []
+                    )[:6],
+                    "hidden_chokepoints": (data.get("hidden_chokepoints") or [])[:5],
+                    "holding_risk_flags": http_holding_flags,
+                },
+                "caveat": (
+                    f"已覆蓋供應鏈部位 {coverage['covered_pct']:.2f}% / 未覆蓋資產 {coverage['uncovered_pct']:.2f}%；"
+                    "透過 Atlas Live API 共單調 Ghosh 引擎完成多階穿透（50% 衝擊 / 90 天 / TTM）。"
+                ),
+            }
+
+    # 2. HTTP 離線時，改以 SQLite 唯讀 1-hop 直接單一獨家依賴結構診斷
+    if allow_sqlite_fallback:
+        fallback_data = _direct_dependency_snapshot_from_sqlite(db_path, mapped_holdings)
+        if fallback_data is not None:
+            return {
+                "available": True,
+                "executed": True,
+                "source_mode": "sqlite_readonly_fallback",
+                "preset_label": preset_label,
+                "coverage": coverage,
+                "xray_data": fallback_data,
+                "caveat": (
+                    f"已覆蓋供應鏈部位 {coverage['covered_pct']:.2f}% / 未覆蓋資產 {coverage['uncovered_pct']:.2f}%；"
+                    "Atlas FastAPI 離線，本次僅呈現 SQLite `mode=ro` 1-hop 單一獨家直接上游與持股風險標記，"
+                    "不含多階 Ghosh 國別穿透估算。"
+                ),
+            }
+
+    return {
+        "available": False,
+        "executed": False,
+        "source_mode": "offline",
+        "preset_label": preset_label,
+        "coverage": coverage,
+        "xray_data": None,
+        "caveat": "Atlas API 離線且無法讀取唯讀資料庫，本次略過 X-Ray。",
+    }
+
+
+def _fmt_num(val: Optional[float], suffix: str = "", decimals: int = 1) -> str:
+    if val is None:
+        return "N/A"
+    return f"{val:.{decimals}f}{suffix}"
+
+
+def format_briefing_markdown(
+    briefing: Dict[str, Any],
+    xray_result: Optional[Dict[str, Any]] = None,
+    section_heading: str = "#### 3. 全球半導體與 AI 供應鏈瓶頸與景氣位階摘要 (Atlas Snapshot)",
+) -> str:
+    """
+    將供應鏈研究簡報與可選 X-Ray 格式化為精煉 Markdown 區塊，
+    直接嵌入每日自動研報、Email 與 Streamlit 研報折疊預覽。
+    """
+    lines: List[str] = [section_heading]
+    if not briefing or not briefing.get("available"):
+        lines.append(
+            f"- **狀態**：{briefing.get('caveat', 'Atlas 目前離線，本次略過供應鏈實證章節。') if briefing else 'Atlas 離線。'}"
+        )
+        return "\n".join(lines)
+
+    stats = briefing.get("universe_stats") or {}
+    lines.append(
+        f"- **資料來源**：`{briefing.get('source_label')}` | **財報/估值基準時間**：`{briefing.get('as_of_date', 'N/A')}`"
+    )
+    lines.append(
+        f"- **覆蓋圖譜**：`{stats.get('total_nodes', 0)}` 節點、`{stats.get('total_edges', 0)}` 條實體供應鏈邊、"
+        f"`{stats.get('pure_play_count', 0)}` 家純業務可比企業 (`STANDALONE_EQUITY`)、`{stats.get('restrictions_count', 0)}` 條出口管制法源"
+    )
+
+    # Top 瓶頸
+    bottlenecks = briefing.get("top_bottlenecks") or []
+    if bottlenecks:
+        is_ghosh = bottlenecks[0].get("metric_type") == "ghosh_spillover_vaar"
+        bn_title = (
+            "**系統性實體瓶頸 Top 5（50% 衝擊 × 90 天 Ghosh 外溢 VAaR）**"
+            if is_ghosh
+            else "**實體單一獨家瓶頸 Top 5（離線結構代理：`is_single_source` 邊數）**"
+        )
+        lines.append(f"- {bn_title}：")
+        for idx, bn in enumerate(bottlenecks, start=1):
+            if is_ghosh:
+                lines.append(
+                    f"  {idx}. **{bn['name_zh']} (`{bn['ticker']}`)**：外溢附加價值損失 `${_fmt_num(bn.get('spillover_value_added_loss_bil'), 'B', 2)}` | "
+                    f"波及下游 `{bn.get('downstream_affected_count', 0)}` 家 | Ghosh 乘數 `{_fmt_num(bn.get('ghosh_linear_multiplier'), 'x', 2)}`"
+                )
+            else:
+                lines.append(
+                    f"  {idx}. **{bn['name_zh']} (`{bn['ticker']}`)**：單一獨家供應邊 `{bn.get('single_source_edges', 0)}` 條 "
+                    f"(總對外供應 `{bn.get('total_out_edges', 0)}` 條，直接下游 `{bn.get('direct_downstream_count', 0)}` 家)"
+                )
+
+    # 景氣高點低本益比陷阱
+    traps = briefing.get("cyclical_peak_traps") or []
+    parent_traps_n = int(stats.get("cyclical_trap_parent_count") or 0)
+    lines.append(
+        f"- **景氣高點低本益比陷阱警示 (`CYCLICAL_PEAK_TRAP`)**："
+        f"純業務標的共 `{len(traps)}` 家觸發"
+        + (f"（另有 `{parent_traps_n}` 家綜合母公司節點已分開列管）" if parent_traps_n else "")
+        + "——此類標的當期營益率大幅高於跨週期均值，低 P/E 具景氣頂峰內生性假象，嚴禁直接視為便宜買點："
+    )
+    if traps:
+        for t in traps[:10]:
+            lines.append(
+                f"  - **{t['name_zh']} (`{t['ticker']}`)**：TTM P/E `{_fmt_num(t.get('trailing_pe'), 'x')}` / "
+                f"Fwd P/E `{_fmt_num(t.get('forward_pe'), 'x')}` | 52W 位階 `{_fmt_num(t.get('price_52w_position_pct'), '%')}` | "
+                f"當期營益率 `{_fmt_num(t.get('effective_operating_margin_pct'), '%')}` vs 跨週期均值 `{_fmt_num(t.get('through_the_cycle_om_pct'), '%')}`"
+            )
+    else:
+        lines.append("  - 目前無純業務標的觸發景氣高點低本益比陷阱。")
+
+    # 52W 位階兩端（純業務）
+    extremes = briefing.get("valuation_extremes") or {}
+    high_52w = extremes.get("high_52w") or []
+    low_52w = extremes.get("low_52w") or []
+    if high_52w:
+        hi_str = "、".join(
+            f"{x['name_zh']}({x['ticker']} {_fmt_num(x.get('price_52w_position_pct'), '%')})"
+            for x in high_52w
+        )
+        lines.append(f"- **純業務 52W 價格高位 Top 3**：{hi_str}")
+    if low_52w:
+        lo_str = "、".join(
+            f"{x['name_zh']}({x['ticker']} {_fmt_num(x.get('price_52w_position_pct'), '%')})"
+            for x in low_52w
+        )
+        lines.append(f"- **純業務 52W 價格低位 Bottom 3**：{lo_str}")
+
+    # 出口管制
+    rest = briefing.get("restrictions_summary") or {}
+    corridors = rest.get("by_corridor") or {}
+    if corridors:
+        corr_str = "、".join(f"{k} `{v}` 條" for k, v in list(corridors.items())[:4])
+        entity_list_n = int(stats.get("entity_list_nodes_count") or 0)
+        lines.append(
+            f"- **地緣出口管制摘要**：共 `{rest.get('total_count', 0)}` 條法源（{corr_str}）；"
+            f"列管 `EXPORT_CONTROLLED` 企業 `{stats.get('export_controlled_nodes_count', 0)}` 家、"
+            f"`ENTITY_LIST` 實體清單 `{entity_list_n}` 家。"
+        )
+
+    # 可選 X-Ray 區段
+    if xray_result:
+        cov = xray_result.get("coverage") or {}
+        label = xray_result.get("preset_label") or "指定持股/觀察清單"
+        lines.append(f"- **供應鏈物理斷鏈 X-Ray（{label}）**：")
+        if cov:
+            lines.append(
+                f"  - **口徑覆蓋率揭露**：已覆蓋供應鏈部位 `{cov.get('covered_pct', 0.0):.2f}%` vs 未覆蓋資產 `{cov.get('uncovered_pct', 0.0):.2f}%`"
+            )
+            if cov.get("mapping_notes"):
+                lines.append(f"  - **ADR/去重對應**：{', '.join(cov['mapping_notes'])}")
+            if cov.get("excluded_non_supply_chain"):
+                ex_syms = ", ".join(x["symbol"] for x in cov["excluded_non_supply_chain"])
+                lines.append(f"  - **已嚴格排除非供應鏈總經資產**：`{ex_syms}`")
+            if cov.get("unmatched_equities"):
+                um_syms = ", ".join(x["symbol"] for x in cov["unmatched_equities"])
+                lines.append(f"  - **未收錄於 Atlas 圖譜之現股**：`{um_syms}`")
+
+        if xray_result.get("executed") and xray_result.get("xray_data"):
+            xd = xray_result["xray_data"]
+            surf_str = "、".join(
+                f"{c['country']} {c['weight_pct']:.1f}%" for c in (xd.get("surface_country_exposure") or [])[:4]
+            )
+            lines.append(
+                f"  - **持股集中度 HHI**：`{xd.get('portfolio_hhi')}` (`{xd.get('portfolio_hhi_tier')}`) | **帳面國別**：{surf_str or 'N/A'}"
+            )
+            lt = [
+                c
+                for c in (xd.get("lookthrough_country_exposure") or [])
+                if _safe_float(c.get("indirect_weighted_severity_pct")) and float(c["indirect_weighted_severity_pct"]) > 0
+            ]
+            if lt:
+                lt_str = "、".join(
+                    f"{c['country']} 間接嚴重度 {float(c['indirect_weighted_severity_pct']):.1f}%"
+                    for c in lt[:4]
+                )
+                lines.append(f"  - **Ghosh 國別穿透間接曝險**：{lt_str}")
+            cps = xd.get("hidden_chokepoints") or []
+            if cps:
+                if xray_result.get("source_mode") == "http_live":
+                    cp_str = "、".join(
+                        f"{c['name_zh']}({c.get('headquarters_country', '?')}, 加權間接衝擊 {float(c.get('indirect_weighted_severity_pct', 0)):.1f}%, 波及 {c.get('affected_holdings_count', 0)} 檔)"
+                        for c in cps[:4]
+                    )
+                    lines.append(f"  - **核心隱藏單一瓶頸 Top 4**：{cp_str}")
+                else:
+                    cp_str = "、".join(
+                        f"{c['name_zh']}({c.get('headquarters_country', '?')}, 覆蓋權重 {float(c.get('exposed_weight_pct', 0)):.1f}%, 連結 {c.get('affected_holdings_count', 0)} 檔)"
+                        for c in cps[:4]
+                    )
+                    lines.append(f"  - **直連 1-hop 單一獨家上游供應商**：{cp_str}")
+            flags = xd.get("holding_risk_flags") or []
+            if flags:
+                flag_parts = []
+                for f in flags[:6]:
+                    tags = []
+                    if f.get("cyclical_peak_trap"):
+                        tags.append("景氣高點陷阱")
+                    geo = str(f.get("geopolitical_status") or "CLEAN").upper()
+                    if geo in _ADVERSE_GEOPOLITICAL_STATUSES:
+                        tags.append(geo)
+                    if tags:
+                        flag_parts.append(f"{f['name_zh']}({'/'.join(tags)})")
+                if flag_parts:
+                    lines.append(f"  - **持股風險標記**：{'、'.join(flag_parts)}")
+        else:
+            lines.append(f"  - **執行狀態**：{xray_result.get('caveat', '未執行')}")
+
+    lines.append(f"- **方法論與時效揭露**：{briefing.get('caveat', '')}")
+    return "\n".join(lines)
+
+
+def format_briefing_for_llm_prompt(
+    briefing: Dict[str, Any],
+    xray_result: Optional[Dict[str, Any]] = None,
+) -> str:
+    """
+    產生專供 Gemini 投研 Agent 使用的結構化實證上下文，強制內嵌反幻覺約束條件。
+    """
+    md = format_briefing_markdown(
+        briefing,
+        xray_result=xray_result,
+        section_heading="【Tech_Supply_Chain_Atlas 實體供應鏈實證快照】",
+    )
+    guardrail = (
+        "\n【供應鏈實證引用鐵律（嚴禁幻覺）】：\n"
+        "1. 凡提及具體企業之瓶頸外溢損失 (VAaR)、單一獨家供應邊數、P/E、52W 位階、營益率與跨週期均值、"
+        "出口管制條數或組合覆蓋率，必須嚴格引用上方實證快照數字，禁止憑空捏造或補寫未列出的財務數字。\n"
+        "2. 對於標註為 `CYCLICAL_PEAK_TRAP` 的標的，必須明確指出「當期營益率遠高於跨週期均值所造成的低 P/E 景氣高點假象」，不可誤判為低估買點。\n"
+        "3. 若快照註明為「離線唯讀快照」或某組合覆蓋率為 0%，必須在報告中如實揭露，嚴禁偽造多階 Ghosh 數據。"
+    )
+    return f"{md}\n{guardrail}"

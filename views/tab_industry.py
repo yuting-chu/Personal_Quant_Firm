@@ -22,7 +22,19 @@ import os
 
 from modules.tradingview import render_tv_chart
 from modules.ai_engine import generate_content_with_fallback
+from modules.database import save_macro_report
+from modules.time_utils import get_taipei_datestr
+from modules.atlas_client import (
+    fetch_supply_chain_briefing,
+    format_briefing_markdown,
+    format_briefing_for_llm_prompt,
+)
 from views.tab_macro import fetch_macro_matrix
+
+
+@st.cache_data(ttl=300, show_spinner=False)
+def _load_industry_atlas_briefing():
+    return fetch_supply_chain_briefing()
 
 # 11 大 S&P 500 精選行業 ETF 官方標的
 SECTOR_ETFS = {
@@ -441,10 +453,19 @@ def render(api_key: str):
     st.markdown("---")
 
     # ==========================================
-    # 4. 🤖 首席跨資產產業研究員 Agent (升級版)
+    # 4. 🤖 首席跨資產產業研究員 Agent (升級版：宏觀 + Atlas 實體供應鏈實證注入)
     # ==========================================
-    st.markdown("#### 🤖 首席跨資產產業研究員 Agent (全自動宏觀參數注入)")
-    st.caption("AI Agent 將自動提取上方宏觀淨水庫水位、薩姆衰退指標與當前板塊評分，產出機構級產業鏈跨資產定價報告。")
+    st.markdown("#### 🤖 首席跨資產產業研究員 Agent (全自動宏觀與實體供應鏈參數注入)")
+    st.caption("AI Agent 將自動提取上方宏觀淨水庫水位、薩姆衰退指標、當前板塊評分，以及 Tech_Supply_Chain_Atlas 實體瓶頸與景氣高點陷阱數據，產出機構級產業鏈跨資產投資分析報告。")
+
+    atlas_briefing = _load_industry_atlas_briefing()
+    with st.expander("🔗 預覽本次分析注入之實體供應鏈實證快照 (Atlas 唯讀摘要)", expanded=False):
+        st.markdown(
+            format_briefing_markdown(
+                atlas_briefing,
+                section_heading="##### 全球半導體與 AI 供應鏈瓶頸與景氣位階快照",
+            )
+        )
 
     target_sec_code = chain_info.get("sector_code", "XLK")
     matched_sec_row = allocation_df[allocation_df['代碼'] == target_sec_code]
@@ -454,18 +475,24 @@ def render(api_key: str):
 
     ind_q = st.text_input(
         "輸入跨市場產業問題：",
-        f"在當前宏觀情境【{overlay['regime_title']}】下，【{selected_chain}】的上游商品/匯率如何傳導至個股定價與選擇權波動率？"
+        f"在當前宏觀情境【{overlay['regime_title']}】下，【{selected_chain}】的上游商品/匯率與實體供應鏈瓶頸如何傳導至個股定價、景氣估值風險與選擇權波動率？"
+    )
+    save_ind_report = st.checkbox(
+        "💾 產出後自動歸檔至歷史研報庫（可於交易看板與總經戰情室翻閱）",
+        value=True,
+        key="chk_save_ind_chain_report",
     )
 
     if st.button("🚀 向跨資產研究員發送分析請求", key="btn_ind_chain_ai_v2"):
         if not api_key:
             st.error("請在側邊欄設定 Gemini API Key！")
         else:
-            with st.spinner("跨資產研究員正在整合宏觀情境、上游商品成本、匯率與個股選擇權曲面進行深度推演..."):
+            with st.spinner("跨資產研究員正在整合宏觀情境、實體供應鏈瓶頸/景氣估值快照、上游成本與選擇權曲面進行深度推演..."):
                 try:
+                    atlas_prompt_block = format_briefing_for_llm_prompt(atlas_briefing)
                     prompt = f"""
                     你是一位頂級全球跨資產對衝基金的 Senior Cross-Asset Equity Researcher（首席跨資產產業研究員）。
-                    請針對以下產業鏈與當前底層宏觀計量指標，進行機構級的深度傳導分析：
+                    請針對以下產業鏈、底層宏觀計量指標與實體供應鏈實證快照，進行機構級的深度投資分析：
 
                     【全域宏觀情境定位】：
                     - 宏觀週期：{overlay['regime_title']} ({overlay['regime_desc']})
@@ -481,14 +508,27 @@ def render(api_key: str):
                     - 下游資產：{chain_info['equity_name']}
                     - 核心審查問題：{ind_q}
 
+                    {atlas_prompt_block}
+
                     【報告輸出標準與章節要求】：
-                    請依序產出專業研報，並於每個核心章節末尾附上【白話大白話總結】：
-                    1. 【成本與匯率傳導機制】：上游大宗商品/匯率變動如何直接衝擊中下游供應鏈 CapEx、代工毛利與定價權。
-                    2. 【跨資產隱含波動率 (IV Surface) 與偏斜 (Skew) 傳導】：匯率或大宗劇烈波動時，下游客戶端選擇權近遠月 IV 與 OTM Put 避險買盤如何演變。
-                    3. 【跨市場高凸性與對衝策略 (Trade Ideas)】：具體給出如何結合現貨、外匯/大宗期貨與個股選擇權 (如 Collar, Dispersion, 或 Tail Risk Hedge) 建立非對稱報酬倉位。
+                    請依序產出專業研報，並於每個核心章節末尾附上【白話總結】：
+                    1. 【成本、匯率與實體供應鏈瓶頸傳導】：分析上游大宗商品/匯率與單一獨家瓶頸（如微影、先進代工、高階材料與出口管制）如何衝擊中下游供應鏈 CapEx、毛利與定價權（若當前審查鏈條非半導體/AI 硬體，請客觀說明其與半導體供應鏈之關聯度或區隔）。
+                    2. 【景氣週期與估值陷阱檢核 (CYCLICAL_PEAK_TRAP Audit)】：對照 Atlas 實證快照中之當期營益率與跨週期均值，辨識哪些標的具「景氣高點低 P/E 假象」，避免誤判買點。
+                    3. 【跨資產隱含波動率 (IV Surface) 與交易策略 (Trade Ideas)】：結合現貨、外匯/大宗期貨與選擇權提出具風控紀律的配置與避險構想。
                     4. 【研究員總結與風控清單】：列出 2 個關鍵監測臨界點 (Trigger Thresholds) 與相應部位減碼條件。
                     """
                     report_text = generate_content_with_fallback(api_key, prompt)
                     st.info(report_text)
+                    if save_ind_report and report_text:
+                        try:
+                            save_macro_report(
+                                report_type="跨資產與供應鏈深度投資分析",
+                                title=f"跨資產供應鏈研報：{selected_chain} ({get_taipei_datestr()})",
+                                summary=f"板塊 {target_sec_code} ({sec_stance}) × Atlas ({atlas_briefing.get('source_mode', 'offline')}) 投資分析",
+                                content_markdown=report_text,
+                            )
+                            st.success("✅ 研報已同步歸檔至歷史研報庫 (`macro_daily_reports`)。")
+                        except Exception as save_err:
+                            st.warning(f"研報已生成，但歸檔資料庫異常: {save_err}")
                 except Exception as e:
                     st.error(f"連線失敗: {e}")

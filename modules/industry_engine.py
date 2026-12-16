@@ -22,6 +22,7 @@ import yfinance as yf
 
 from modules.time_utils import get_taipei_timestamp, get_taipei_datestr
 from modules.database import save_macro_report
+from modules.atlas_client import fetch_supply_chain_briefing, format_briefing_markdown
 
 logger = logging.getLogger("IndustryPricingEngine")
 
@@ -137,10 +138,13 @@ def scan_industry_and_prices(lookback_days: int = 90) -> pd.DataFrame:
         return pd.DataFrame()
 
 
-def update_and_generate_industry_report(persist_db: bool = True) -> Dict[str, Any]:
+def update_and_generate_industry_report(
+    persist_db: bool = True,
+    include_supply_chain: bool = True,
+) -> Dict[str, Any]:
     """
     定期運行核心入口：
-    抓取產業與價格，進行雙軸定價權重計算，並持久化至 SQLite 研報庫
+    抓取產業與價格，進行雙軸定價權重計算，並結合 Tech_Supply_Chain_Atlas 唯讀快照持久化至 SQLite 研報庫
     """
     df = scan_industry_and_prices()
     if df.empty:
@@ -152,7 +156,29 @@ def update_and_generate_industry_report(persist_db: bool = True) -> Dict[str, An
     top_alpha = df.sort_values(by="相對 Alpha (%)", ascending=False).head(3)
     bottom_alpha = df.sort_values(by="相對 Alpha (%)", ascending=True).head(3)
 
-    summary_msg = f"掃描完成！共覆蓋 {len(df)} 檔產業與核心標的。強勢領漲: {', '.join(top_alpha['代碼'].tolist())}；超買過熱標的: {len(overbought)} 檔。"
+    # 唯讀讀取 Atlas 實體供應鏈簡報（逾時 2.5s，離線優雅降級，絕不阻斷排程）
+    atlas_briefing = None
+    atlas_section_md = ""
+    supply_chain_summary_note = ""
+    if include_supply_chain:
+        try:
+            atlas_briefing = fetch_supply_chain_briefing()
+            atlas_section_md = format_briefing_markdown(atlas_briefing)
+            if atlas_briefing.get("available"):
+                trap_cnt = int(
+                    (atlas_briefing.get("universe_stats") or {}).get(
+                        "cyclical_trap_standalone_count", 0
+                    )
+                )
+                supply_chain_summary_note = f"；供應鏈景氣高點陷阱警示: {trap_cnt} 檔"
+        except Exception as atlas_err:
+            logger.warning(f"讀取 Atlas 供應鏈摘要異常（不影響研報產出）: {atlas_err}")
+
+    summary_msg = (
+        f"掃描完成！共覆蓋 {len(df)} 檔產業與核心標的。"
+        f"強勢領漲: {', '.join(top_alpha['代碼'].tolist())}；"
+        f"超買過熱標的: {len(overbought)} 檔{supply_chain_summary_note}。"
+    )
 
     # 組裝 Markdown 研報
     md_lines = [
@@ -171,6 +197,9 @@ def update_and_generate_industry_report(persist_db: bool = True) -> Dict[str, An
     md_lines.append("\n#### 2. 落後防禦板塊 Bottom 3")
     for _, r in bottom_alpha.iterrows():
         md_lines.append(f"- **{r['名稱']} ({r['代碼']})**：最新價 `${r['最新價格 ($)']}` | 1M 報酬 `{r['1M 報酬 (%)']}%` | Alpha `{r['相對 Alpha (%)']}%` | RSI `{r['14D RSI']}` ({r['價格估值狀態']})")
+
+    if atlas_section_md:
+        md_lines.append("\n" + atlas_section_md)
 
     content_markdown = "\n".join(md_lines)
 
@@ -208,7 +237,8 @@ def update_and_generate_industry_report(persist_db: bool = True) -> Dict[str, An
         "success": True,
         "dataframe": df,
         "summary": summary_msg,
-        "report_markdown": content_markdown
+        "report_markdown": content_markdown,
+        "atlas_briefing": atlas_briefing,
     }
 
 

@@ -4,6 +4,25 @@
 
 ---
 
+## [1.24.0] - 2026-12-16
+
+### 🔗 唯讀串接 Tech_Supply_Chain_Atlas 實體供應鏈研究報告與投資分析引擎
+
+#### 新增與強化 (Added & Enhanced)
+- **🔌 唯讀供應鏈研究轉接器 (`modules/atlas_client.py`)**：
+  - 以本機 `Tech_Supply_Chain_Atlas` 為單一真相來源（不複製資料表、不重寫 Ghosh 模擬器、完全隔離自動交易與風控邏輯）。
+  - 採用 **HTTP 優先（`timeout=2.5s`）＋ SQLite 嚴格唯讀 (`mode=ro`) 降級快照**架構：FastAPI 啟動時取用即時共單調 Ghosh 外溢 VAaR 與多階投組穿透；離線時優雅降級至 `atlas.db` 唯讀欄位（景氣高點陷阱、跨週期營益率、35 條出口管制、單一獨家邊結構代理與 1-hop 直連上游），並於研報明確揭露基準時間與口徑差異。
+  - 實作嚴格標的口徑防呆與覆蓋率守恆：排除總經期貨 (`/MES`, `/MGC`, `/M6J` 等)、外匯、公債 (`TLT`) 與寬基 ETF，內建美股 ADR（`TSM → COMP_TSMC`、`ASML → COMP_ASML` 等）與多事業部主實體去重（`AAPL → COMP_APPLE`），強制揭露「已覆蓋部位 % vs 未覆蓋資產 %」。
+  - 估值摘要嚴格區分 `STANDALONE_EQUITY` 與母公司綜合體 (`PARENT_EQUITY`)，標示 `CYCLICAL_PEAK_TRAP`（當期營益率遠高於跨週期均值之低 P/E 景氣高點假象）並附帶 LLM 反幻覺實證引用鐵律。
+- **📊 自動排程產業研報升級 (`modules/industry_engine.py`)**：
+  - 每 6 小時自動持久化至 `macro_daily_reports` 並寄送 Email 的 `每日產業與標的價格動態研報` 新增「全球半導體與 AI 供應鏈瓶頸與景氣位階摘要」章節，附完整例外隔離保護。
+- **🤖 既有平台投研報告與 IC 會議升級 (`views/tab_industry.py` & `views/tab_audit.py`)**：
+  - 不新增分頁、不嵌拓撲圖 iframe，直接將 Atlas 實證快照注入 `🏭 產業研究與個股圖表` 首席跨資產研究員 Agent（附預設收合之摘要預覽折疊區）與 `📝 稽核覆盤與 AI 投委會` 之 `🏛️ IC 聯席會議`、`🏭 產業鏈跨資產定價報告`（補齊即時 11 大板塊數據與自選觀察個股 / Atlas Preset / 帳戶唯讀口徑 X-Ray），並支援一鍵自動歸檔至歷史研報庫。
+- **🧪 擴充自動化回歸測試 (`tests/test_atlas_client.py`)**：
+  - 新增 8 項完整測試涵蓋口徑排除、ADR 去重與覆蓋率守恆、HTTP Live / SQLite `mode=ro` 降級 / 全離線保護、`industry_engine` 異常隔離與本機真實 `atlas.db` 唯讀冒煙測試，全專案 **48 項單元測試 100% 通過**。
+
+---
+
 ## [1.23.1] - 2026-12-08
 
 ### 🔒 修復重連 `clientId` 隨機飄移、跨 Client 改單 `Error 103` 與空倉殘留 GTC 停損清掃

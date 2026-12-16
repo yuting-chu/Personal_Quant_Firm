@@ -28,12 +28,22 @@ import plotly.graph_objects as go
 import os
 
 from modules.ai_engine import generate_content_with_fallback
+from modules.time_utils import get_taipei_datestr
 from modules.database import (
     get_trade_logs,
     insert_trade_log,
     update_all_pending_trades_status,
     get_today_realized_pnl,
-    get_cumulative_realized_pnl
+    get_cumulative_realized_pnl,
+    save_macro_report,
+)
+from modules.atlas_client import (
+    fetch_supply_chain_briefing,
+    run_supply_chain_xray,
+    parse_watchlist_input,
+    read_account_tracked_assets_readonly,
+    format_briefing_markdown,
+    format_briefing_for_llm_prompt,
 )
 from views.tab_macro import fetch_macro_matrix
 from views.tab_industry import (
@@ -41,6 +51,21 @@ from views.tab_industry import (
     calculate_macro_sector_allocation,
     load_and_calculate_sectors
 )
+
+
+@st.cache_data(ttl=300, show_spinner=False)
+def _load_audit_atlas_briefing():
+    return fetch_supply_chain_briefing()
+
+
+@st.cache_data(ttl=180, show_spinner=False)
+def _run_audit_xray_cached(mode_key: str, custom_raw: str = ""):
+    if mode_key in ("phlx_semi_proxy", "us_ai_big3", "taiwan_semi_core"):
+        return run_supply_chain_xray(preset_id=mode_key)
+    if mode_key == "custom":
+        return run_supply_chain_xray(holdings=parse_watchlist_input(custom_raw))
+    acct_tracked = read_account_tracked_assets_readonly()
+    return run_supply_chain_xray(holdings=acct_tracked)
 
 
 # ==========================================
@@ -356,55 +381,84 @@ def render(total_capital: float, api_key: str):
     # 4. 🏛️ 多 Agent 投資審計委員會 (IC Governance Meeting)
     # ==========================================
     st.markdown("#### 🏛️ 多 Agent 投資審計委員會聯席會議 (Investment Committee Governance)")
-    st.caption("模擬頂級避險基金之投審會 (IC Meeting)：由 CIO (策略投資官) × CRO (風控官) × Lead Quant (計量執行員) 聯席審核：")
+    st.caption("模擬頂級避險基金之投審會 (IC Meeting)：由 CIO (策略投資官) × CRO (風控官) × Lead Quant (計量執行員) 聯席審核（自動注入 Atlas 供應鏈結構風險視角）：")
+
+    atlas_briefing = _load_audit_atlas_briefing()
+    save_ic_report = st.checkbox(
+        "💾 產出後自動歸檔 IC 備忘錄至歷史研報庫",
+        value=True,
+        key="chk_save_ic_memo",
+    )
 
     if st.button("🏛️ 召開 AI 投資審計委員會 (產出 IC 聯席合規審計備忘錄)", type="primary", use_container_width=True, key="btn_ic_meeting"):
         if not api_key:
             st.error("請在側邊欄輸入有效的 Gemini API Key！")
         else:
-            with st.spinner("投審會三大 Agent 正在審議全資產配置與風險合規..."):
+            with st.spinner("投審會三大 Agent 正在審議全資產配置、供應鏈結構風險與合規紀律..."):
                 try:
                     top_c = brinson_summary["top_contributor"] if brinson_summary else "XLK"
                     worst_d = brinson_summary["worst_drag"] if brinson_summary else "XLE"
                     active_a = brinson_summary["active_alpha"] if brinson_summary else 0.5
                     alloc_e = brinson_summary["total_alloc"] if brinson_summary else 0.4
+                    rb_val = brinson_summary["R_b"] if brinson_summary else 0.0
+                    rp_val = brinson_summary["R_p"] if brinson_summary else 0.0
+
+                    # 唯讀檢核目前自動交易追蹤資產的供應鏈口徑覆蓋率，避免 CRO 錯將總經期貨當半導體現貨分析
+                    acct_assets = read_account_tracked_assets_readonly()
+                    acct_xray = run_supply_chain_xray(holdings=acct_assets) if acct_assets else None
+                    atlas_ic_context = format_briefing_for_llm_prompt(
+                        atlas_briefing, xray_result=acct_xray
+                    )
 
                     prompt = f"""
 身為量化避險基金的「投資委員會 (Investment Committee, IC)」，由以下三位核心合夥人共同出席聯席審計會議：
-1. 首席投資官 (Chief Investment Officer, CIO)：審查宏觀板塊輪動是否成功捕捉市場 Alpha。
-2. 首席風控官 (Chief Risk Officer, CRO)：審查保證金佔用、尾部 VaR 與極端熔斷合規性。
-3. 首席量化交易主管 (Head Quant Trader)：審查訂單整股執行效率、換手率與滑價摩擦成本。
+1. 首席投資官 (Chief Investment Officer, CIO)：審查宏觀板塊輪動 Alpha，並結合實體供應鏈景氣位階評估衛星科技配置價值。
+2. 首席風控官 (Chief Risk Officer, CRO)：審查保證金佔用、尾部風險、總經 vs 供應鏈曝險口徑分層與極端熔斷合規性。
+3. 首席量化交易主管 (Head Quant Trader)：審查訂單執行效率、換手率與滑價摩擦成本。
 
 【當前資產組合與審計數據】：
 - 總管理資本 (AUM)：${total_capital:,.0f} USD
 - 累積已實現損益：${cum_realized_pnl:+,.2f} USD | 累積調倉摩擦成本：${total_friction_recorded:,.2f} USD
-- Brinson 主動超額 Alpha：{active_a:+.2f}% (基準報酬: {brinson_summary['R_b']:.2f}% vs 組合: {brinson_summary['R_p']:.2f}%)
+- Brinson 主動超額 Alpha：{active_a:+.2f}% (基準報酬: {rb_val:.2f}% vs 組合: {rp_val:.2f}%)
 - 純資產配置貢獻 (Allocation Effect)：{alloc_e:+.2f}%
 - 表現最佳配置板塊：{top_c} | 拖累板塊：{worst_d}
 - 待審計訂單數：{pending_count} 筆
 
+{atlas_ic_context}
+
 【請依據以下標準議程產出正式的 IC 聯席會議合規備忘錄 (IC Resolution Memo)】：
-1. 【首席投資官 (CIO) 策略評審】：
-   - 評析 Brinson 配置效應是否發揮宏觀超額價值？對當前強勢/弱勢板塊調整提出明確評價。
-2. 【首席風控官 (CRO) 風控覆核】：
-   - 審查各資產類別集中度、滑價損耗佔比與系統性風險，給予風控警示。
+1. 【首席投資官 (CIO) 策略與衛星配置評審】：
+   - 評析 Brinson 配置效應是否發揮宏觀超額價值？並依據 Atlas 供應鏈瓶頸與 `CYCLICAL_PEAK_TRAP` 警示，說明科技/半導體衛星部位應避開哪些景氣頂峰估值陷阱。
+2. 【首席風控官 (CRO) 風控與供應鏈口徑覆核】：
+   - 審查各資產集中度、滑價損耗與系統性風險；明確揭露自動交易主帳戶之供應鏈覆蓋率（嚴禁把總經期貨/TLT 混充半導體風險），並評估若加倉科技衛星現貨時的隱藏單一瓶頸風險。
 3. 【量化執行主管 (Quant Trader) 交易審計】：
-   - 針對調倉整股執行與滑價損耗進行評估，說明手續費是否符合交易預算。
+   - 針對調倉執行與滑價損耗進行評估，說明手續費是否符合交易預算。
 4. 【投審會聯合決議 (IC Resolution & Mandate)】：
    - 給予本期治理評級 (AAA / AA / Watchlist)。
    - 給予正式決議指令：【准許繼續執行常規調倉】或【觸發防禦，限制開倉】。
-5. 【白話決策總結】：附上一段 100 字白話總結，讓一般投資人直觀掌握本次覆盤核心結論。
+5. 【白話決策總結】：附上一段 100 字白話總結，讓投資人直觀掌握本次覆盤核心結論。
 """
                     ic_report = generate_content_with_fallback(api_key, prompt, timeout=120)
                     st.success("✅ **投資審計委員會 (IC) 聯席合規審計備忘錄生成完畢**")
                     st.info(ic_report)
+                    if save_ic_report and ic_report:
+                        try:
+                            save_macro_report(
+                                report_type="IC 投資審計委員會決議備忘錄",
+                                title=f"IC 聯席審計與供應鏈風險備忘錄 ({get_taipei_datestr()})",
+                                summary=f"Active Alpha {active_a:+.2f}% | 累積 PnL ${cum_realized_pnl:+,.2f} | Atlas ({atlas_briefing.get('source_mode', 'offline')})",
+                                content_markdown=ic_report,
+                            )
+                            st.caption("💾 已歸檔至歷史研報庫 (`macro_daily_reports`)。")
+                        except Exception as save_err:
+                            st.warning(f"備忘錄已生成，但歸檔異常: {save_err}")
                 except Exception as e:
                     st.error(f"投審會會議生成失敗: {e}")
 
     st.markdown("---")
 
     # ==========================================
-    # 5. 🤖 機構級多維度投研報告庫 (專題研報保留)
+    # 5. 🤖 機構級多維度投研報告庫 (專題研報保留 + Atlas 實證與 X-Ray 注入)
     # ==========================================
     with st.expander("📚 機構級多維度投研報告生成庫 (Specialized Research Reports)", expanded=False):
         col_sel, col_btn = st.columns([2, 1])
@@ -422,44 +476,142 @@ def render(total_capital: float, api_key: str):
             st.write("")
             gen_report_btn = st.button("🚀 產出專題投研報告", use_container_width=True)
 
+        # 產業鏈專題研報專屬：唯讀 Atlas X-Ray 觀察標的選擇與折疊摘要預覽
+        selected_xray_result = None
+        if "產業" in report_type:
+            xray_mode_options = [
+                "📦 Atlas 範本：費城半導體精選 (PHLX Semi Proxy)",
+                "📦 Atlas 範本：美股 AI 核心三巨頭 (US AI Big 3)",
+                "📦 Atlas 範本：台灣半導體供應鏈核心",
+                "✏️ 自訂衛星持股 / 觀察清單 (支援 ADR 與權重)",
+                "🏦 自動檢測目前 IBKR 追蹤帳戶標的 (唯讀口徑檢核)",
+            ]
+            xray_mode = st.selectbox(
+                "供應鏈 X-Ray 分析標的口徑：",
+                xray_mode_options,
+                key="sel_audit_xray_mode",
+            )
+            custom_watchlist_raw = ""
+            if "自訂" in xray_mode:
+                custom_watchlist_raw = st.text_input(
+                    "輸入觀察個股與權重（支援美股 ADR 如 TSM, ASML；格式 `代碼:權重` 或逗號等權）：",
+                    value="NVDA:30, TSM:25, ASML:20, AVGO:15, MU:10",
+                    key="txt_audit_custom_watchlist",
+                )
+
+            if "費城半導體" in xray_mode:
+                selected_xray_result = _run_audit_xray_cached("phlx_semi_proxy")
+            elif "美股 AI 核心三巨頭" in xray_mode:
+                selected_xray_result = _run_audit_xray_cached("us_ai_big3")
+            elif "台灣半導體" in xray_mode:
+                selected_xray_result = _run_audit_xray_cached("taiwan_semi_core")
+            elif "自訂" in xray_mode:
+                selected_xray_result = _run_audit_xray_cached("custom", custom_watchlist_raw)
+            else:
+                selected_xray_result = _run_audit_xray_cached("account")
+
+            if st.toggle(
+                "🔍 展開預覽本次報告將注入之 Atlas 供應鏈實證與 X-Ray 摘要",
+                value=False,
+                key="tgl_preview_audit_atlas",
+            ):
+                with st.container(border=True):
+                    st.markdown(
+                        format_briefing_markdown(
+                            atlas_briefing,
+                            xray_result=selected_xray_result,
+                            section_heading="##### Atlas 實體供應鏈與投組穿透實證快照",
+                        )
+                    )
+
+        save_special_report = st.checkbox(
+            "💾 產出後自動歸檔至歷史研報庫 (macro_daily_reports)",
+            value=True,
+            key="chk_save_special_report",
+        )
+
         if gen_report_btn:
             if not api_key:
                 st.error("請在側邊欄輸入 Gemini API Key！")
             else:
                 with st.spinner(f"AI 量化投研團隊正在合成【{report_type}】..."):
                     try:
+                        # 提取 11 大板塊實時數據文字摘要，杜絕無數據空模板幻覺
+                        sector_snapshot_lines = []
+                        if allocation_df is not None and not allocation_df.empty:
+                            for _, srow in allocation_df.sort_values(
+                                by="近 1M 報酬 (%)", ascending=False
+                            ).iterrows():
+                                sector_snapshot_lines.append(
+                                    f"- {srow['代碼']} ({srow['產業板塊']}): 1M 報酬 {srow['近 1M 報酬 (%)']:+.2f}%, "
+                                    f"宏觀評分 {srow['宏觀適應評分']:+.2f}, IC 姿態 {srow['配置決議 (IC Stance)']}, "
+                                    f"建議權重 {srow['建議配置比重 (%)']:.1f}%"
+                                )
+                        sector_snapshot_text = (
+                            "\n".join(sector_snapshot_lines)
+                            if sector_snapshot_lines
+                            else "（暫無即時 11 大板塊行情快照）"
+                        )
+
                         if "總經" in report_type:
                             prompt = f"""
                             你是一位頂級資產管理公司 (Asset Management) 的 Lead Macro Strategist。
                             請產出一份專業的【總體經濟與資產配置週報】：
                             - 總本金規模：${total_capital:,.0f} USD (75% 核心對衝 + 25% 衛星)
+                            【即時 11 大 S&P 板塊宏觀定價快照】：
+                            {sector_snapshot_text}
+
                             - 包含架構：
                               1. 【總經象限與貨幣政策】：解析核心 PCE、非農動量與實質利率路徑。
                               2. 【跨資產流動性傳導】：股、債、匯 (USD/JPY)、原油與黃金傳導機制。
-                              3. 【投資委員會配置決議 (IC Action)】：給予本週加減碼具體建議。
+                              3. 【投資委員會配置決議 (IC Action)】：依據上方板塊實時數據給予本週加減碼具體建議。
                             """
                         elif "產業" in report_type:
+                            atlas_prompt_block = format_briefing_for_llm_prompt(
+                                atlas_briefing, xray_result=selected_xray_result
+                            )
                             prompt = f"""
-                            你是一位 Senior Cross-Asset Industry Researcher。
-                            請產出一份專業的【產業鏈跨資產定價與 Alpha 報告】：
-                            - 核心重點：聚焦 AI 半導體算力鏈、大宗能源通膨鏈與消費製造鏈。
-                            - 包含架構：
-                              1. 【板塊相對強弱 Alpha 分析】：對標 S&P 500 之板塊輪動。
-                              2. 【上游成本與匯率傳導】：USD/JPY 設備成本與 WTI 原油對毛利的衝擊。
-                              3. 【產業對衝與套利策略】：如何利用現貨與 ETF 建立跨市場多空配對。
+                            你是一位頂級對衝基金的 Senior Cross-Asset Industry & Supply Chain Researcher。
+                            請嚴格根據以下「即時 11 大板塊市場數據」與「Tech_Supply_Chain_Atlas 實體供應鏈實證快照」，產出一份具可檢驗性的【產業鏈跨資產定價與投資分析報告】：
+
+                            【1. 即時 11 大 S&P 板塊強弱與配置評分】：
+                            {sector_snapshot_text}
+
+                            【2. 實體供應鏈瓶頸、估值防呆與投組穿透實證】：
+                            {atlas_prompt_block}
+
+                            【報告章節要求】：
+                            1. 【板塊相對強弱 Alpha 診斷】：依據上方 11 大板塊真實 1M 報酬與宏觀評分，辨識資金輪動方向。
+                            2. 【全球半導體與 AI 供應鏈瓶頸剖析】：依據 Atlas 實證瓶頸與出口管制法源，拆解關鍵單一來源斷鏈風險（如微影、先進代工、高階封裝與特用材料）如何定價。
+                            3. 【景氣高點低本益比陷阱防呆 (CYCLICAL_PEAK_TRAP)】：明確點出觸發警示之純業務企業，對比其當期營益率與跨週期均值，辨別哪些屬於週期頂峰假象、不可盲目追多。
+                            4. 【觀察組合物理斷鏈 X-Ray 投資解讀】：如實揭露「已覆蓋部位 % vs 未覆蓋資產 %」、ADR 映射與隱藏單一瓶頸，提出具對稱風控的產業配置與對衝策略。
+                            5. 【白話核心行動清單】：以 3 條簡明結論總結本週「應聚焦 / 應避開 / 關鍵風控觀察點」。
                             """
                         else:
+                            atlas_prompt_block = format_briefing_for_llm_prompt(atlas_briefing)
                             prompt = f"""
                             你是一位 Senior Equity Derivatives & Single Stock Analyst。
                             請產出一份專業的【核心個股與選擇權 Greeks 定價報告】：
                             - 核心標的：NVDA (AI 龍頭) 與 SPY (大盤指數期權)。
+                            {atlas_prompt_block}
                             - 包含架構：
-                              1. 【個股基本面與技術動量】：現價支撐壓力與 20MA 趨勢判定。
+                              1. 【個股基本面、供應鏈景氣位階與技術動量】：結合 Atlas 實證數據檢視 NVDA 是否觸發 `CYCLICAL_PEAK_TRAP` 及 52W 價格位階與出口管制風險。
                               2. 【期權波動率與 Greeks 結構】：Delta-Neutral 避險、Theta 衰減與 Gamma 風險。
-                              3. 【具體交易執行指令】：履約價 (Strike)、到期日 (DTE) 與停損條件建議。
+                              3. 【具體交易執行與風控原則】：履約價區間思路、到期日 (DTE) 與停損條件建議。
                             """
                         report_text = generate_content_with_fallback(api_key, prompt, timeout=120)
                         st.success(f"✅ 【{report_type}】產出完畢")
                         st.markdown(report_text)
+                        if save_special_report and report_text:
+                            try:
+                                save_macro_report(
+                                    report_type=report_type.split(" (")[0].strip(),
+                                    title=f"{report_type.split(' (')[0].strip()} ({get_taipei_datestr()})",
+                                    summary=f"機構專題研報 | Atlas ({atlas_briefing.get('source_mode', 'offline')})",
+                                    content_markdown=report_text,
+                                )
+                                st.caption("💾 專題研報已自動歸檔至歷史研報庫 (`macro_daily_reports`)。")
+                            except Exception as save_err:
+                                st.warning(f"報告產出成功，但歸檔資料庫異常: {save_err}")
                     except Exception as e:
                         st.error(f"報告生成失敗: {e}")
