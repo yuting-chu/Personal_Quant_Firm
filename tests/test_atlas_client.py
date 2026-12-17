@@ -22,6 +22,7 @@ import pandas as pd
 
 from modules import atlas_client
 from modules import industry_engine
+from views import tab_industry
 
 
 def _create_mock_atlas_sqlite(db_path: str) -> None:
@@ -245,6 +246,21 @@ class TestAtlasResearchClient(unittest.TestCase):
         self.assertEqual(xray["xray_data"]["hidden_chokepoints"][0]["node_id"], "COMP_TSMC")
         self.assertAlmostEqual(xray["xray_data"]["hidden_chokepoints"][0]["exposed_weight_pct"], 70.0, places=2)
 
+        # 驗證散點圖資料僅收錄 STANDALONE_EQUITY，且 om_spread_pp 計算精確
+        pts = briefing["cycle_scatter_points"]
+        self.assertEqual(len(pts), 5)  # NVDA, TSMC, ASML, MU, SMIC（排除 PARENT_EQUITY）
+        nvda_pt = next(p for p in pts if p["node_id"] == "COMP_NVIDIA")
+        self.assertAlmostEqual(nvda_pt["om_spread_pp"], 17.0, places=1)
+        self.assertTrue(nvda_pt["cyclical_peak_trap"])
+
+        # 驗證 tab_industry 雙圖表構建無誤（散點圖雙 trace + 離線瓶頸條形圖）
+        fig_sc = tab_industry.build_atlas_cycle_scatter_fig(briefing)
+        self.assertIsNotNone(fig_sc)
+        self.assertEqual(len(fig_sc.data), 2)
+        fig_bn = tab_industry.build_atlas_bottleneck_bar_fig(briefing)
+        self.assertIsNotNone(fig_bn)
+        self.assertIn("離線結構代理", fig_bn.layout.title.text)
+
         # Markdown 與 LLM Prompt 格式化驗證（含反幻覺鐵律）
         md = atlas_client.format_briefing_markdown(briefing, xray_result=xray)
         self.assertIn("CYCLICAL_PEAK_TRAP", md)
@@ -361,6 +377,10 @@ class TestAtlasResearchClient(unittest.TestCase):
             self.assertEqual(b["source_mode"], "http_live")
             self.assertEqual(b["top_bottlenecks"][0]["metric_type"], "ghosh_spillover_vaar")
             self.assertAlmostEqual(b["top_bottlenecks"][0]["spillover_value_added_loss_bil"], 50.96, places=2)
+            self.assertEqual(len(b["cycle_scatter_points"]), 2)
+            fig_bn_live = tab_industry.build_atlas_bottleneck_bar_fig(b)
+            self.assertIsNotNone(fig_bn_live)
+            self.assertIn("Ghosh 外溢 VAaR", fig_bn_live.layout.title.text)
 
             x = atlas_client.run_supply_chain_xray(
                 holdings=[
@@ -431,6 +451,9 @@ class TestAtlasResearchClient(unittest.TestCase):
         self.assertGreaterEqual(b["universe_stats"]["total_edges"], 350)
         self.assertGreaterEqual(b["universe_stats"]["restrictions_count"], 30)
         self.assertTrue(any(t["node_id"] == "COMP_NVIDIA" for t in b["cyclical_peak_traps"]))
+        self.assertGreaterEqual(len(b["cycle_scatter_points"]), 70)
+        self.assertIsNotNone(tab_industry.build_atlas_cycle_scatter_fig(b))
+        self.assertIsNotNone(tab_industry.build_atlas_bottleneck_bar_fig(b))
 
 
 if __name__ == "__main__":

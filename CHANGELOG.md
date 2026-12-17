@@ -4,6 +4,21 @@
 
 ---
 
+## [1.24.1] - 2026-12-17
+
+### 📊 產業分頁新增免 AI 直覽「估值防呆散點圖 × 瓶頸條形圖」與預設展開供應鏈簡報
+
+#### 新增與優化 (Added & Enhanced)
+- **📈 擴充散點圖計量欄位 (`modules/atlas_client.py`)**：
+  - 於 HTTP Live 與 SQLite `mode=ro` 降級模式同步輸出 `cycle_scatter_points`（涵蓋全部 `STANDALONE_EQUITY` 純業務標的之 `price_52w_position_pct`、`om_spread_pp = 當期營益率 − 跨週期均值`、市值、P/E、次產業與地緣標記）。
+- **🖼️ 免問 AI 直接可視化研報區塊 (`views/tab_industry.py`)**：
+  - 新增 `build_atlas_cycle_scatter_fig()`（76 家純業務「營益率週期超額 × 52W 價格位階」散點圖，紅點突顯 9 家 `CYCLICAL_PEAK_TRAP` 與左下角週期谷底標的，對數縮放氣泡）與 `build_atlas_bottleneck_bar_fig()`（Top 5 瓶頸橫向長條圖，自動區分 Live Ghosh VAaR 與離線單一獨家邊代理）。
+  - 將供應鏈實證文字簡報改為預設直接展開顯示於圖表下方，開啟 `🏭 產業研究與個股圖表` 免點 AI 即可直接閱讀完整圖文簡報。
+- **🧪 擴充圖表與數據單元測試 (`tests/test_atlas_client.py`)**：
+  - 補齊 `cycle_scatter_points` 精確計算與 Plotly 雙圖表建構驗證，全專案 **48 項單元測試 100% 通過**。
+
+---
+
 ## [1.24.0] - 2026-12-16
 
 ### 🔗 唯讀串接 Tech_Supply_Chain_Atlas 實體供應鏈研究報告與投資分析引擎

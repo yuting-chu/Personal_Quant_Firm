@@ -36,6 +36,185 @@ from views.tab_macro import fetch_macro_matrix
 def _load_industry_atlas_briefing():
     return fetch_supply_chain_briefing()
 
+
+def build_atlas_cycle_scatter_fig(briefing: dict):
+    """
+    繪製「純業務半導體景氣營益率超額 × 52W 價格位階」估值防呆散點圖：
+    - X 軸：52W 價格位階 (%)
+    - Y 軸：當期營益率 − 跨週期平均營益率 (pp)
+    - 紅點：CYCLICAL_PEAK_TRAP 景氣高點陷阱；藍點：一般純業務標的 (STANDALONE_EQUITY)
+    """
+    points = (briefing or {}).get("cycle_scatter_points") or []
+    if not points:
+        return None
+
+    traps = [p for p in points if p.get("cyclical_peak_trap")]
+    normal = [p for p in points if not p.get("cyclical_peak_trap")]
+
+    # 針對一般標的僅標註極端週期谷底 (Top 3 最低營益率超額) 與大型龍頭 (Top 2 市值)，保持版面俐落不重疊
+    trough_ids = {
+        p["node_id"]
+        for p in sorted(normal, key=lambda x: (x.get("om_spread_pp", 0.0), str(x.get("node_id"))))[:3]
+    }
+    giant_ids = {
+        p["node_id"]
+        for p in sorted(
+            normal,
+            key=lambda x: (-(x.get("market_cap_usd_bil") or 0.0), str(x.get("node_id"))),
+        )[:2]
+    }
+    label_normal_ids = trough_ids | giant_ids
+
+    def _build_hover(p: dict) -> str:
+        t_pe = f"{p['trailing_pe']:.1f}x" if p.get("trailing_pe") is not None else "N/A"
+        f_pe = f"{p['forward_pe']:.1f}x" if p.get("forward_pe") is not None else "N/A"
+        mcap_str = f"${p['market_cap_usd_bil']:,.1f}B" if p.get("market_cap_usd_bil") is not None else "N/A"
+        return (
+            f"<b>{p.get('name_zh', '-')} ({p.get('ticker', '-')})</b><br>"
+            f"次產業：{p.get('subsector_name_zh', '-')}<br>"
+            f"52W 價格位階：{p['price_52w_position_pct']:.1f}%<br>"
+            f"營益率週期超額：{p['om_spread_pp']:+.1f} pp "
+            f"(當期 {p['effective_operating_margin_pct']:.1f}% vs 跨週期 {p['through_the_cycle_om_pct']:.1f}%)<br>"
+            f"TTM / Fwd P/E：{t_pe} / {f_pe}<br>"
+            f"市值：{mcap_str} | 地緣：{p.get('geopolitical_status', 'CLEAN')}"
+        )
+
+    def _bubble_size(p: dict) -> float:
+        mcap = max(float(p.get("market_cap_usd_bil") or 5.0), 0.0)
+        return float(np.clip(np.log1p(mcap) * 3.3, 8.0, 26.0))
+
+    fig = go.Figure()
+
+    if normal:
+        fig.add_trace(
+            go.Scatter(
+                x=[p["price_52w_position_pct"] for p in normal],
+                y=[p["om_spread_pp"] for p in normal],
+                mode="markers+text",
+                name=f"一般純業務標的 ({len(normal)})",
+                text=[
+                    str(p.get("ticker") or "") if p.get("node_id") in label_normal_ids else ""
+                    for p in normal
+                ],
+                textposition="bottom center",
+                textfont=dict(size=10, color="#cbd5e1"),
+                hovertext=[_build_hover(p) for p in normal],
+                hoverinfo="text",
+                marker=dict(
+                    size=[_bubble_size(p) for p in normal],
+                    color="#38bdf8",
+                    opacity=0.72,
+                    line=dict(width=1, color="#0ea5e9"),
+                ),
+            )
+        )
+
+    if traps:
+        fig.add_trace(
+            go.Scatter(
+                x=[p["price_52w_position_pct"] for p in traps],
+                y=[p["om_spread_pp"] for p in traps],
+                mode="markers+text",
+                name=f"景氣高點陷阱 CYCLICAL_PEAK_TRAP ({len(traps)})",
+                text=[str(p.get("ticker") or "") for p in traps],
+                textposition="top center",
+                textfont=dict(size=10, color="#fca5a5"),
+                hovertext=[_build_hover(p) for p in traps],
+                hoverinfo="text",
+                marker=dict(
+                    size=[_bubble_size(p) + 2.0 for p in traps],
+                    color="#ef4444",
+                    opacity=0.92,
+                    line=dict(width=1.5, color="#fef2f2"),
+                ),
+            )
+        )
+
+    fig.add_hline(
+        y=0.0,
+        line_dash="dash",
+        line_color="#94a3b8",
+        annotation_text="跨週期營益率中軸 (0 pp)",
+        annotation_position="bottom right",
+        annotation_font=dict(size=10, color="#cbd5e1"),
+    )
+    fig.add_vline(
+        x=50.0,
+        line_dash="dot",
+        line_color="#64748b",
+        annotation_text="52W 中位 (50%)",
+        annotation_position="top right",
+        annotation_font=dict(size=10, color="#94a3b8"),
+    )
+
+    fig.update_layout(
+        template="plotly_dark",
+        title=f"📊 半導體純業務估值防呆：營益率週期超額 × 52W 價格位階 (N={len(points)})",
+        xaxis_title="52W 價格位階 (%)",
+        yaxis_title="當期營益率 − 跨週期均值 (pp)",
+        height=370,
+        margin=dict(l=12, r=14, t=58, b=16),
+        legend=dict(orientation="h", yanchor="bottom", y=1.01, xanchor="left", x=0.0, font=dict(size=11)),
+    )
+    return fig
+
+
+def build_atlas_bottleneck_bar_fig(briefing: dict):
+    """
+    繪製實體供應鏈 Top 5 瓶頸橫向長條圖：
+    - Live HTTP 模式：90 天 50% 斷鏈 Ghosh 外溢 VAaR ($B)
+    - SQLite 唯讀降級模式：單一獨家供應邊數 (`is_single_source` 結構代理)
+    """
+    bns = (briefing or {}).get("top_bottlenecks") or []
+    if not bns:
+        return None
+
+    ordered = list(reversed(bns))
+    is_ghosh = ordered[0].get("metric_type") == "ghosh_spillover_vaar"
+
+    labels = [f"{b.get('name_zh', b.get('node_id', '-'))}" for b in ordered]
+    if is_ghosh:
+        values = [float(b.get("spillover_value_added_loss_bil") or 0.0) for b in ordered]
+        texts = [
+            f"${v:.1f}B (波及 {int(b.get('downstream_affected_count') or 0)} 家)"
+            for v, b in zip(values, ordered)
+        ]
+        title = "🧱 系統性實體瓶頸 Top 5 (Ghosh 外溢 VAaR)"
+        x_title = "外溢附加價值損失 ($B, 50%×90d)"
+    else:
+        values = [int(b.get("single_source_edges") or 0) for b in ordered]
+        texts = [
+            f"{v} 條獨家 (下游 {int(b.get('direct_downstream_count') or 0)} 家)"
+            for v, b in zip(values, ordered)
+        ]
+        title = "🧱 實體獨家瓶頸 Top 5 (離線結構代理)"
+        x_title = "單一獨家供應邊數 (is_single_source)"
+
+    max_v = max(values) if values else 1.0
+    fig = go.Figure(
+        go.Bar(
+            x=values,
+            y=labels,
+            orientation="h",
+            text=texts,
+            textposition="outside",
+            marker=dict(
+                color=values,
+                colorscale=[[0.0, "#f59e0b"], [1.0, "#ef4444"]],
+                showscale=False,
+            ),
+        )
+    )
+    fig.update_layout(
+        template="plotly_dark",
+        title=title,
+        xaxis_title=x_title,
+        xaxis=dict(range=[0, max_v * 1.48 if max_v > 0 else 1]),
+        height=370,
+        margin=dict(l=10, r=24, t=58, b=16),
+    )
+    return fig
+
 # 11 大 S&P 500 精選行業 ETF 官方標的
 SECTOR_ETFS = {
     "XLK": "資訊科技 (Technology)",
@@ -453,19 +632,43 @@ def render(api_key: str):
     st.markdown("---")
 
     # ==========================================
-    # 4. 🤖 首席跨資產產業研究員 Agent (升級版：宏觀 + Atlas 實體供應鏈實證注入)
+    # 4. 🔗 全球半導體與 AI 供應鏈研究簡報與估值防呆圖 (Atlas 唯讀實證，免問 AI 直接閱讀)
+    # ==========================================
+    st.markdown("#### 🔗 全球半導體與 AI 供應鏈研究簡報與估值防呆 (Atlas 唯讀實證)")
+    atlas_briefing = _load_industry_atlas_briefing()
+
+    if atlas_briefing.get("available"):
+        st.caption(
+            f"無需觸發 AI 即可直接檢視最新實證圖表與研報摘要｜來源：`{atlas_briefing.get('source_label')}`｜"
+            f"財報基準時間：`{atlas_briefing.get('as_of_date', 'N/A')}`"
+        )
+        col_sc_left, col_sc_right = st.columns([1.45, 1.0])
+        with col_sc_left:
+            scatter_fig = build_atlas_cycle_scatter_fig(atlas_briefing)
+            if scatter_fig is not None:
+                st.plotly_chart(scatter_fig, use_container_width=True)
+        with col_sc_right:
+            bn_fig = build_atlas_bottleneck_bar_fig(atlas_briefing)
+            if bn_fig is not None:
+                st.plotly_chart(bn_fig, use_container_width=True)
+
+        with st.container(border=True):
+            st.markdown(
+                format_briefing_markdown(
+                    atlas_briefing,
+                    section_heading="##### 📋 全球半導體與 AI 供應鏈瓶頸、景氣陷阱與出口管制簡報",
+                )
+            )
+    else:
+        st.info(atlas_briefing.get("caveat", "Atlas 目前離線，暫不顯示供應鏈實證簡報。"))
+
+    st.markdown("---")
+
+    # ==========================================
+    # 5. 🤖 首席跨資產產業研究員 Agent (升級版：宏觀 + Atlas 實體供應鏈實證注入)
     # ==========================================
     st.markdown("#### 🤖 首席跨資產產業研究員 Agent (全自動宏觀與實體供應鏈參數注入)")
-    st.caption("AI Agent 將自動提取上方宏觀淨水庫水位、薩姆衰退指標、當前板塊評分，以及 Tech_Supply_Chain_Atlas 實體瓶頸與景氣高點陷阱數據，產出機構級產業鏈跨資產投資分析報告。")
-
-    atlas_briefing = _load_industry_atlas_briefing()
-    with st.expander("🔗 預覽本次分析注入之實體供應鏈實證快照 (Atlas 唯讀摘要)", expanded=False):
-        st.markdown(
-            format_briefing_markdown(
-                atlas_briefing,
-                section_heading="##### 全球半導體與 AI 供應鏈瓶頸與景氣位階快照",
-            )
-        )
+    st.caption("如需針對特定問題進行跨資產投資推演，AI Agent 會自動代入上方宏觀指標與 Atlas 供應鏈實證快照，產出深度分析並歸檔至歷史研報庫。")
 
     target_sec_code = chain_info.get("sector_code", "XLK")
     matched_sec_row = allocation_df[allocation_df['代碼'] == target_sec_code]

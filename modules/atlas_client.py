@@ -575,6 +575,7 @@ def _build_briefing_from_http(
     standalone_traps: List[Dict[str, Any]] = []
     parent_traps_count = 0
     standalone_with_52w: List[Dict[str, Any]] = []
+    cycle_scatter_points: List[Dict[str, Any]] = []
     export_controlled_count = 0
     entity_list_count = 0
 
@@ -587,6 +588,11 @@ def _build_briefing_from_http(
 
         scope = str(r.get("valuation_scope") or "").upper()
         is_trap = bool(r.get("cyclical_peak_trap"))
+        eff_om = _safe_float(r.get("effective_operating_margin_pct"))
+        ttc_om = _safe_float(r.get("through_the_cycle_om_pct"))
+        pos_52w = _safe_float(r.get("price_52w_position_pct"))
+        mcap = _safe_float(r.get("market_cap_usd_bil"))
+
         if is_trap:
             if scope == "STANDALONE_EQUITY":
                 standalone_traps.append(
@@ -594,14 +600,12 @@ def _build_briefing_from_http(
                         "node_id": r.get("node_id"),
                         "name_zh": r.get("name_zh"),
                         "ticker": r.get("ticker") or "-",
-                        "market_cap_usd_bil": _safe_float(r.get("market_cap_usd_bil")),
+                        "market_cap_usd_bil": mcap,
                         "trailing_pe": _safe_float(r.get("trailing_pe")),
                         "forward_pe": _safe_float(r.get("forward_pe")),
-                        "price_52w_position_pct": _safe_float(r.get("price_52w_position_pct")),
-                        "effective_operating_margin_pct": _safe_float(
-                            r.get("effective_operating_margin_pct")
-                        ),
-                        "through_the_cycle_om_pct": _safe_float(r.get("through_the_cycle_om_pct")),
+                        "price_52w_position_pct": pos_52w,
+                        "effective_operating_margin_pct": eff_om,
+                        "through_the_cycle_om_pct": ttc_om,
                         "spillover_value_added_loss_bil": _safe_float(
                             r.get("spillover_value_added_loss_bil")
                         ),
@@ -611,7 +615,6 @@ def _build_briefing_from_http(
             else:
                 parent_traps_count += 1
 
-        pos_52w = _safe_float(r.get("price_52w_position_pct"))
         if scope == "STANDALONE_EQUITY" and pos_52w is not None:
             standalone_with_52w.append(
                 {
@@ -623,6 +626,24 @@ def _build_briefing_from_http(
                     "cyclical_peak_trap": is_trap,
                 }
             )
+            if eff_om is not None and ttc_om is not None:
+                cycle_scatter_points.append(
+                    {
+                        "node_id": r.get("node_id"),
+                        "name_zh": r.get("name_zh"),
+                        "ticker": r.get("ticker") or "-",
+                        "subsector_name_zh": r.get("subsector_name_zh") or "-",
+                        "market_cap_usd_bil": mcap,
+                        "price_52w_position_pct": round(pos_52w, 2),
+                        "effective_operating_margin_pct": round(eff_om, 2),
+                        "through_the_cycle_om_pct": round(ttc_om, 2),
+                        "om_spread_pp": round(eff_om - ttc_om, 2),
+                        "trailing_pe": _safe_float(r.get("trailing_pe")),
+                        "forward_pe": _safe_float(r.get("forward_pe")),
+                        "cyclical_peak_trap": is_trap,
+                        "geopolitical_status": geo or "CLEAN",
+                    }
+                )
 
     standalone_traps.sort(
         key=lambda x: (
@@ -631,6 +652,12 @@ def _build_briefing_from_http(
         )
     )
     standalone_with_52w.sort(key=lambda x: (-x["price_52w_position_pct"], str(x["node_id"])))
+    cycle_scatter_points.sort(
+        key=lambda x: (
+            -(x["market_cap_usd_bil"] if x["market_cap_usd_bil"] is not None else -1.0),
+            str(x["node_id"]),
+        )
+    )
 
     db_meta = health.get("database") or {}
     as_of_date = radar_summary.get("as_of_date") or "N/A"
@@ -652,6 +679,7 @@ def _build_briefing_from_http(
         },
         "top_bottlenecks": top_bottlenecks,
         "cyclical_peak_traps": standalone_traps,
+        "cycle_scatter_points": cycle_scatter_points,
         "valuation_extremes": {
             "high_52w": standalone_with_52w[:3],
             "low_52w": list(reversed(standalone_with_52w[-3:])) if len(standalone_with_52w) >= 3 else [],
@@ -691,6 +719,7 @@ def _build_briefing_from_sqlite_readonly(
                 """
                 SELECT
                     n.node_id, n.name_zh, n.layer_id,
+                    s.name_zh AS subsector_name_zh,
                     c.ticker, c.headquarters_country, c.market_cap_usd_bil,
                     c.operating_margin_pct, c.segment_operating_margin_pct,
                     c.through_the_cycle_om_pct, c.trailing_pe, c.forward_pe,
@@ -698,6 +727,7 @@ def _build_briefing_from_sqlite_readonly(
                     c.cyclical_peak_trap, c.geopolitical_status
                 FROM nodes n
                 JOIN companies c ON n.company_id = c.company_id
+                LEFT JOIN subsectors s ON n.subsector_id = s.subsector_id
                 """
             ).fetchall()
         ]
@@ -756,6 +786,7 @@ def _build_briefing_from_sqlite_readonly(
         standalone_traps: List[Dict[str, Any]] = []
         parent_traps_count = 0
         standalone_with_52w: List[Dict[str, Any]] = []
+        cycle_scatter_points: List[Dict[str, Any]] = []
         pure_play_count = 0
         export_controlled_count = 0
         entity_list_count = 0
@@ -774,6 +805,8 @@ def _build_briefing_from_sqlite_readonly(
                 r.get("segment_operating_margin_pct"), r.get("operating_margin_pct")
             )
             ttc_om = _safe_float(r.get("through_the_cycle_om_pct"))
+            pos_52w = _safe_float(r.get("price_52w_position_pct"))
+            mcap = _safe_float(r.get("market_cap_usd_bil"))
 
             if is_trap:
                 if scope == "STANDALONE_EQUITY":
@@ -782,10 +815,10 @@ def _build_briefing_from_sqlite_readonly(
                             "node_id": r["node_id"],
                             "name_zh": r["name_zh"],
                             "ticker": r.get("ticker") or "-",
-                            "market_cap_usd_bil": _safe_float(r.get("market_cap_usd_bil")),
+                            "market_cap_usd_bil": mcap,
                             "trailing_pe": _safe_float(r.get("trailing_pe")),
                             "forward_pe": _safe_float(r.get("forward_pe")),
-                            "price_52w_position_pct": _safe_float(r.get("price_52w_position_pct")),
+                            "price_52w_position_pct": pos_52w,
                             "effective_operating_margin_pct": eff_om,
                             "through_the_cycle_om_pct": ttc_om,
                             "spillover_value_added_loss_bil": None,
@@ -795,7 +828,6 @@ def _build_briefing_from_sqlite_readonly(
                 else:
                     parent_traps_count += 1
 
-            pos_52w = _safe_float(r.get("price_52w_position_pct"))
             if scope == "STANDALONE_EQUITY" and pos_52w is not None:
                 standalone_with_52w.append(
                     {
@@ -807,6 +839,24 @@ def _build_briefing_from_sqlite_readonly(
                         "cyclical_peak_trap": is_trap,
                     }
                 )
+                if eff_om is not None and ttc_om is not None:
+                    cycle_scatter_points.append(
+                        {
+                            "node_id": r["node_id"],
+                            "name_zh": r["name_zh"],
+                            "ticker": r.get("ticker") or "-",
+                            "subsector_name_zh": r.get("subsector_name_zh") or "-",
+                            "market_cap_usd_bil": mcap,
+                            "price_52w_position_pct": round(pos_52w, 2),
+                            "effective_operating_margin_pct": round(eff_om, 2),
+                            "through_the_cycle_om_pct": round(ttc_om, 2),
+                            "om_spread_pp": round(eff_om - ttc_om, 2),
+                            "trailing_pe": _safe_float(r.get("trailing_pe")),
+                            "forward_pe": _safe_float(r.get("forward_pe")),
+                            "cyclical_peak_trap": is_trap,
+                            "geopolitical_status": geo or "CLEAN",
+                        }
+                    )
 
         standalone_traps.sort(
             key=lambda x: (
@@ -815,6 +865,12 @@ def _build_briefing_from_sqlite_readonly(
             )
         )
         standalone_with_52w.sort(key=lambda x: (-x["price_52w_position_pct"], str(x["node_id"])))
+        cycle_scatter_points.sort(
+            key=lambda x: (
+                -(x["market_cap_usd_bil"] if x["market_cap_usd_bil"] is not None else -1.0),
+                str(x["node_id"]),
+            )
+        )
 
         return {
             "available": True,
@@ -833,6 +889,7 @@ def _build_briefing_from_sqlite_readonly(
             },
             "top_bottlenecks": top_bottlenecks,
             "cyclical_peak_traps": standalone_traps,
+            "cycle_scatter_points": cycle_scatter_points,
             "valuation_extremes": {
                 "high_52w": standalone_with_52w[:3],
                 "low_52w": list(reversed(standalone_with_52w[-3:])) if len(standalone_with_52w) >= 3 else [],
@@ -881,6 +938,7 @@ def fetch_supply_chain_briefing(
         "universe_stats": {},
         "top_bottlenecks": [],
         "cyclical_peak_traps": [],
+        "cycle_scatter_points": [],
         "valuation_extremes": {"high_52w": [], "low_52w": []},
         "restrictions_summary": {"total_count": 0, "by_corridor": {}, "top_restricted_nodes": []},
         "caveat": "Tech_Supply_Chain_Atlas 目前離線，本次研報略過供應鏈實證章節。",
