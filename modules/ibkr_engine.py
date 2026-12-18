@@ -578,10 +578,13 @@ class IBKREngine:
         action: str,
         quantity: float,
         stop_price: float,
-        sec_type: str = "FUT"
+        sec_type: str = "FUT",
+        contract: Optional[Any] = None,
     ) -> Dict[str, Any]:
         """
         為裸露持倉單獨補掛 GTC 保護性停損單 (Orphan Position Guard)：
+        - 若呼叫端提供精確持倉 `contract` (含 conId 與到期月)，強制直接沿用該合約下單，
+          絕不以 make_contract() 誤解析為次月合約釀成跨月爆倉。
         - 停損單強制 tif='GTC'，跨日不失效。
         - 期貨合約 (FUT / CONTFUT) 強制啟用 outsideRth=True；美股現股 (STK) 維持 False。
         """
@@ -589,28 +592,42 @@ class IBKREngine:
             return {"success": False, "msg": "無法連線至本地 TWS (Port 7497)"}
 
         try:
-            contract = self.make_contract(symbol, sec_type)
+            target_contract = contract if contract is not None else self.make_contract(symbol, sec_type)
+            if contract is not None and not getattr(target_contract, "exchange", ""):
+                c_sec = str(getattr(target_contract, "secType", sec_type) or sec_type).upper()
+                if c_sec == "STK":
+                    target_contract.exchange = "SMART"
+                else:
+                    try:
+                        qualified = self.ib.qualifyContracts(target_contract)
+                        if qualified:
+                            target_contract = qualified[0]
+                    except Exception:
+                        pass
             action_clean = action.upper().strip()
             qty_clean = abs(float(quantity))
             snapped_stop = snap_price_to_contract_tick(symbol, stop_price)
-            is_futures = str(sec_type or "").upper() in ("FUT", "CONTFUT")
+            eff_sec = str(getattr(target_contract, "secType", sec_type) or sec_type).upper()
+            is_futures = eff_sec in ("FUT", "CONTFUT")
 
             order = StopOrder(action_clean, qty_clean, snapped_stop)
             order.tif = "GTC"
             order.outsideRth = is_futures
-            trade = self.ib.placeOrder(contract, order)
+            trade = self.ib.placeOrder(target_contract, order)
             self.ib.sleep(0.4)
 
+            c_label = getattr(target_contract, "localSymbol", "") or symbol
             logger.info(
-                f"🛡️ [裸倉保護停損單] {symbol} {action_clean} {qty_clean} STP @ {snapped_stop} "
-                f"(tif=GTC, outsideRth={is_futures}, OrderID: {trade.order.orderId})"
+                f"🛡️ [裸倉保護停損單] {c_label} {action_clean} {qty_clean} STP @ {snapped_stop} "
+                f"(conId={getattr(target_contract, 'conId', 0)}, tif=GTC, outsideRth={is_futures}, OrderID: {trade.order.orderId})"
             )
             return {
                 "success": True,
                 "order_id": trade.order.orderId,
                 "stop_price": snapped_stop,
                 "tif": "GTC",
-                "outsideRth": is_futures
+                "outsideRth": is_futures,
+                "con_id": getattr(target_contract, "conId", 0),
             }
         except Exception as e:
             logger.error(f"補掛保護性停損單失敗 ({symbol}): {e}")

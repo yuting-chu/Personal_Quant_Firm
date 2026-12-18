@@ -4,6 +4,29 @@
 
 ---
 
+## [1.25.0] - 2026-12-18
+
+### 🎯 階段一標的收斂（9 → 4 檔正交主力）、消除歐盤假突破與週末跳空防護
+
+#### 優化與風控強化 (Enhanced & Risk Hardening)
+- **🎯 標的池收斂開關 (`scripts/daemon_auto_trader.py`)**：
+  - 依據 `2026-11-29 ~ 2026-12-18` 全量交易復盤結果（239 筆獨立平倉），於 `ASSET_CONFIG` 新增 `enabled_for_new_entries` 與 `is_symbol_enabled_for_new_entries()`：
+    - 啟用開新倉（4 檔正交主力）：**`/MCL`（能源）、`/M2K`（美股羅素）、`/MGC`（黃金）、`TLT`（長債負相關壓艙石）**。
+    - 暫停開新倉（5 檔高摩擦/顯著負期望/高度共線）：`/MES`（統計顯著虧損 `p=0.023`）、`/MBT`（佔全場 42% 手續費且 `Payoff 0.46`）、`/M6E`、`/M6J`、`/MNQ`；仍完整保留其合約規格於 `ASSET_CONFIG`，確保既有在倉部位持續享有裸倉停損守護、動態 ATR 保本追蹤止損、淨部位反向沖銷與空倉殘留 GTC 停損清掃。
+- **🕒 消除歐盤低流動性假突破 (`scripts/daemon_auto_trader.py`)**：
+  - 將 `/MCL` 與 `/MGC` 的 `allowed_sessions` 收斂為純 **`["US_RTH"]`**（移除 `LONDON` 歐盤開倉），回歸 NYMEX / COMEX 主流動性定價時段。
+- **🛡️ 週末休市前夕禁開新倉保護窗 (`scripts/daemon_auto_trader.py`)**：
+  - 新增 `is_weekend_entry_cutoff()`（台北時間週六 `03:00–05:00`，對應美東週五收盤前最後 2 小時），全面禁止週末前夕新開倉以規避 48 小時週末跳空風險。
+- **🔬 Walk-Forward 歷史回測研究引擎 (`scripts/research_focus_backtest.py`)**：
+  - 新增可重現之 4 檔主力 60 日 15M × 120 日 1H 無未來函數回測腳本（含真實來回手續費 + 雙邊 2 ticks 滑價 + 樣本內外 50/50 切分檢定）。
+- **🚨 P0 緊急修復：期貨換月日跨合約誤單與爆倉防護 (`modules/ibkr_engine.py` & `scripts/daemon_auto_trader.py`)**：
+  - 根因修復：`place_protective_stop_order()`、裸倉停損守護 (`5.6a`) 與淨部位智能沖銷 (`Position Netting`) 原先以 `make_contract(sym)` 重新解析合約，導致舊月到期合約（如 `2026-12-18` 到期之 `MCLF7 +4`）觸發防護與沖銷時，反覆誤送 `SELL` 單至次月 `MCLG7`，釀成 `-60` 口跨月異常曝險。
+  - 新增 `is_contract_expiring_today_or_past()`、`is_matching_stop_for_position()`（強制 `conId` 一致）、`prepare_position_contract_for_order()`（嚴格沿用持倉原合約 `conId` 與到期月下單），並新增 `q_max × 2` 異常大部位自動沖銷鎖，杜絕換月日誤單與無控制市價倒貨。
+- **🧪 擴充單元測試 (`tests/test_audit_remediation.py`)**：
+  - 新增 `test_phase_b_focus_universe_us_rth_and_weekend_cutoff` 與 `test_contract_rollover_conid_isolation`，全專案 **50 項單元測試 100% 通過**。
+
+---
+
 ## [1.24.1] - 2026-12-17
 
 ### 📊 產業分頁新增免 AI 直覽「估值防呆散點圖 × 瓶頸條形圖」與預設展開供應鏈簡報

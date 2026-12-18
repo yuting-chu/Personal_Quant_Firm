@@ -149,6 +149,7 @@ MAX_TOTAL_INDEX_CONTRACTS = 4       # 美股三大指數期貨 (/MES, /MNQ, /M2K
 ASSET_CONFIG = {
     "/MES": {
         "yf": "ES=F", "dec": 2, "sec": "FUT", "qty": 1, "is_index": True,
+        "enabled_for_new_entries": False,
         "k1": 0.6, "k2": 1.5, "k3": 2.5, "min_sl": 8.0, "default_price": 7530.0,
         "name": "微型標普", "tick": 0.25, "multiplier": 5.0,
         "q_min": 1, "q_max": 3, "lot_step": 1,
@@ -157,6 +158,7 @@ ASSET_CONFIG = {
     },
     "/MNQ": {
         "yf": "NQ=F", "dec": 2, "sec": "FUT", "qty": 1, "is_index": True,
+        "enabled_for_new_entries": False,
         "k1": 0.5, "k2": 1.8, "k3": 2.8, "min_sl": 25.0, "default_price": 27680.0,
         "name": "微型那指", "tick": 0.25, "multiplier": 2.0,
         "q_min": 1, "q_max": 2, "lot_step": 1,
@@ -165,6 +167,7 @@ ASSET_CONFIG = {
     },
     "/M6J": {
         "yf": "6J=F", "dec": 6, "sec": "FUT", "qty": 1, "is_index": False,
+        "enabled_for_new_entries": False,
         "k1": 0.6, "k2": 1.8, "k3": 2.5, "min_sl": 0.000030, "default_price": 0.006275,
         "name": "微型日圓期貨", "tick": 0.000001, "multiplier": 1250000.0,
         "q_min": 1, "q_max": 5, "lot_step": 1,
@@ -173,14 +176,16 @@ ASSET_CONFIG = {
     },
     "/MGC": {
         "yf": "GC=F", "dec": 2, "sec": "FUT", "qty": 1, "is_index": False,
+        "enabled_for_new_entries": True,
         "k1": 0.6, "k2": 1.8, "k3": 2.8, "min_sl": 4.0, "default_price": 3870.0,
         "name": "微型黃金", "tick": 0.10, "multiplier": 10.0,
         "q_min": 1, "q_max": 3, "lot_step": 1,
-        "allowed_sessions": ["LONDON", "US_RTH"],
-        "session_quotas": {"LONDON": 2, "US_RTH": 3}
+        "allowed_sessions": ["US_RTH"],
+        "session_quotas": {"US_RTH": 3}
     },
     "/M6E": {
         "yf": "6E=F", "dec": 4, "sec": "FUT", "qty": 1, "is_index": False,
+        "enabled_for_new_entries": False,
         "k1": 0.6, "k2": 2.0, "k3": 3.0, "min_sl": 0.0015, "default_price": 1.0950,
         "name": "微型歐元期貨", "tick": 0.0001, "multiplier": 12500.0,
         "q_min": 1, "q_max": 5, "lot_step": 1,
@@ -189,14 +194,16 @@ ASSET_CONFIG = {
     },
     "/MCL": {
         "yf": "CL=F", "dec": 2, "sec": "FUT", "qty": 1, "is_index": False,
+        "enabled_for_new_entries": True,
         "k1": 0.6, "k2": 2.0, "k3": 3.0, "min_sl": 0.40, "default_price": 88.0,
         "name": "微型原油", "tick": 0.01, "multiplier": 100.0,
         "q_min": 1, "q_max": 4, "lot_step": 1,
-        "allowed_sessions": ["LONDON", "US_RTH"],
-        "session_quotas": {"LONDON": 2, "US_RTH": 3}
+        "allowed_sessions": ["US_RTH"],
+        "session_quotas": {"US_RTH": 3}
     },
     "TLT": {
         "yf": "TLT", "dec": 2, "sec": "STK", "qty": 50, "is_index": False,
+        "enabled_for_new_entries": True,
         "k1": 0.6, "k2": 2.0, "k3": 3.0, "min_sl": 0.40, "default_price": 79.5,
         "name": "長天期美債", "tick": 0.01, "multiplier": 1.0,
         "q_min": 100, "q_max": 300, "lot_step": 50,
@@ -205,6 +212,7 @@ ASSET_CONFIG = {
     },
     "/M2K": {
         "yf": "RTY=F", "dec": 2, "sec": "FUT", "qty": 1, "is_index": True,
+        "enabled_for_new_entries": True,
         "k1": 0.6, "k2": 1.8, "k3": 2.8, "min_sl": 4.0, "default_price": 2790.0,
         "name": "微型羅素", "tick": 0.10, "multiplier": 5.0,
         "q_min": 1, "q_max": 5, "lot_step": 1,
@@ -213,6 +221,7 @@ ASSET_CONFIG = {
     },
     "/MBT": {
         "yf": "BTC-USD", "dec": 1, "sec": "FUT", "qty": 1, "is_index": False,
+        "enabled_for_new_entries": False,
         "k1": 0.6, "k2": 1.8, "k3": 2.8, "min_sl": 300.0, "default_price": 65000.0,
         "name": "微型比特幣", "tick": 5.0, "multiplier": 0.1,
         "q_min": 1, "q_max": 4, "lot_step": 1,
@@ -300,6 +309,78 @@ def is_equity_close_cutoff(dt: Optional[datetime] = None) -> bool:
     """
     now_dt = dt or datetime.now()
     return now_dt.hour == 4
+
+
+def is_symbol_enabled_for_new_entries(symbol: str, cfg: Optional[Dict[str, Any]] = None) -> bool:
+    """
+    檢查標的是否允許開啟新倉：
+    - 暫停開倉之標的仍完整保留於 ASSET_CONFIG，確保在倉部位繼續享有裸倉停損守護、
+      動態 ATR 保本追蹤止損、淨部位反向沖銷與空倉殘留 GTC 停損清掃。
+    """
+    target_cfg = cfg if cfg is not None else ASSET_CONFIG.get(symbol, {})
+    return bool(target_cfg.get("enabled_for_new_entries", True))
+
+
+def is_weekend_entry_cutoff(dt: Optional[datetime] = None) -> bool:
+    """
+    週末跳空風險防護窗 (台北時間週六 03:00 ~ 05:00，對應美東週五盤後收盤前最後 2 小時)：
+    禁止所有標的於週末休市前夕開啟新倉，杜絕像 12/12 週六 04:00 開立 /M2K 空單抱過週末跳空受損。
+    """
+    now_dt = dt or datetime.now()
+    return now_dt.weekday() == 5 and (3 <= now_dt.hour < 5)
+
+
+def is_contract_expiring_today_or_past(contract: Any, ref_dt: Optional[datetime] = None) -> bool:
+    """
+    偵測期貨合約是否於今日到期或已過期 (lastTradeDateOrContractMonth <= YYYYMMDD)。
+    到期日舊月合約禁止由自動程式跨月補掛 GTC 停損或自動沖銷，防止換月日誤對次月合約反覆下單。
+    """
+    sec_type = str(getattr(contract, "secType", "") or "").upper()
+    if sec_type != "FUT":
+        return False
+    raw_exp = str(getattr(contract, "lastTradeDateOrContractMonth", "") or "").strip()
+    digits = "".join(ch for ch in raw_exp if ch.isdigit())
+    if len(digits) < 8:
+        return False
+    today_str = (ref_dt or datetime.now()).strftime("%Y%m%d")
+    return digits[:8] <= today_str
+
+
+def is_matching_stop_for_position(trade: Any, pos_contract: Any, close_action: str) -> bool:
+    """
+    嚴格以平倉方向 + 精確合約 conId 核對停損單是否真的保護該筆持倉：
+    若雙方均具正整數 conId，則 conId 必須完全一致（避免次月合約 MCLG7 的單子被誤判為保護舊月 MCLF7）。
+    """
+    if str(getattr(trade.order, "action", "") or "").upper() != close_action.upper():
+        return False
+    pos_cid = int(getattr(pos_contract, "conId", 0) or 0)
+    ord_cid = int(getattr(trade.contract, "conId", 0) or 0)
+    if pos_cid > 0 and ord_cid > 0:
+        return pos_cid == ord_cid
+    return True
+
+
+def prepare_position_contract_for_order(engine: Any, pos_contract: Any, cfg: Dict[str, Any]) -> Any:
+    """
+    將 IBKR positions() 回傳的持倉合約補齊下單所需之交易所欄位，確保嚴格綁定原 conId 與到期月，
+    絕不呼叫 make_contract(sym) 誤切換至次月新合約。
+    """
+    import copy
+    c = copy.copy(pos_contract)
+    sec_type = str(getattr(c, "secType", cfg.get("sec", "FUT")) or "").upper()
+    if not getattr(c, "exchange", ""):
+        if sec_type == "STK":
+            c.exchange = "SMART"
+        elif getattr(c, "primaryExchange", ""):
+            c.exchange = c.primaryExchange
+        else:
+            try:
+                qualified = engine.ib.qualifyContracts(c)
+                if qualified:
+                    c = qualified[0]
+            except Exception:
+                pass
+    return c
 
 
 def evaluate_technical_direction(asset_regime: str) -> Optional[str]:
@@ -1041,19 +1122,33 @@ def run_daemon(interval_sec: int = 20, run_once: bool = False, port: int = 7497)
                         tick_sz = float(cfg_match.get("tick", 0.01))
                         regime_atr = float(cached_regimes.get(cfg_key, {}).get("atr", 0.0)) if cfg_key else 0.0
 
-                        # 僅承認「平倉方向正確」之有效停損單
+                        # 僅承認「平倉方向正確且 conId 完全一致」之有效停損單
                         raw_stops = stop_orders_by_sym.get(pos_sym, []) or stop_orders_by_sym.get(clean_sym, [])
-                        matching_stops = [st for st in raw_stops if str(st.order.action).upper() == close_action]
+                        matching_stops = [
+                            st for st in raw_stops
+                            if is_matching_stop_for_position(st, pos.contract, close_action)
+                        ]
+                        pos_con_id = int(getattr(pos.contract, "conId", 0) or 0)
+                        pos_local_sym = getattr(pos.contract, "localSymbol", "") or pos_sym
 
                         ticker = engine.ib.reqMktData(pos.contract)
                         safe_sleep(0.5, engine)
                         max_dev = 0.02 if any(k in pos_sym for k in ["EUR", "M6E", "JPY", "M6J", "MJY"]) else (0.03 if "TLT" in pos_sym else 0.15)
                         curr_mkt = extract_safe_market_price(ticker, ref_price=entry_price, max_deviation_pct=max_dev)
 
-                        # 5.6a 裸倉停損守護：若部位無任何有效停損單，自動依 ATR 補掛 GTC 保護停損
+                        # 5.6a 裸倉停損守護：若部位無任何有效停損單，嚴格綁定原持倉合約 (conId) 補掛 GTC 保護停損
                         if not matching_stops:
                             if cfg_key and cfg_match:
-                                last_att = orphan_stop_last_attempt.get(cfg_key, datetime.min)
+                                guard_key = (cfg_key, pos_con_id)
+                                last_att = orphan_stop_last_attempt.get(guard_key, datetime.min)
+                                if is_contract_expiring_today_or_past(pos.contract, now):
+                                    if (now - last_att).total_seconds() >= ORPHAN_STOP_COOLDOWN_SECONDS:
+                                        orphan_stop_last_attempt[guard_key] = now
+                                        add_recent_log(
+                                            f"🚨 【到期合約警報】{pos_local_sym} (到期日 {getattr(pos.contract, 'lastTradeDateOrContractMonth', '?')}) "
+                                            f"持有 {pos.position:+.0f} 口且今日到期，禁止自動補掛跨月 GTC 停損，請盡速人工平倉/展期！"
+                                        )
+                                    continue
                                 if (now - last_att).total_seconds() >= ORPHAN_STOP_COOLDOWN_SECONDS:
                                     ref_mkt = curr_mkt or cached_regimes.get(cfg_key, {}).get("price") or entry_price
                                     prot_stop = compute_orphan_protective_stop(
@@ -1063,21 +1158,23 @@ def run_daemon(interval_sec: int = 20, run_once: bool = False, port: int = 7497)
                                         atr_val=regime_atr,
                                         cfg=cfg_match
                                     )
-                                    orphan_stop_last_attempt[cfg_key] = now
+                                    orphan_stop_last_attempt[guard_key] = now
                                     add_recent_log(
-                                        f"🚨 【裸倉停損守護 (Orphan Guard)】偵測到 {cfg_key} 持有 {pos.position:+.0f} 單位卻無有效 {close_action} 停損單！"
-                                        f"立即補掛 GTC 保護停損 @ {prot_stop:.{dec}f} (成本 {entry_price:.{dec}f}, 現價 {ref_mkt:.{dec}f})..."
+                                        f"🚨 【裸倉停損守護 (Orphan Guard)】偵測到 {pos_local_sym} (conId={pos_con_id}) 持有 {pos.position:+.0f} 單位卻無有效 {close_action} 停損單！"
+                                        f"立即依原合約補掛 GTC 保護停損 @ {prot_stop:.{dec}f} (成本 {entry_price:.{dec}f}, 現價 {ref_mkt:.{dec}f})..."
                                     )
+                                    exact_contract = prepare_position_contract_for_order(engine, pos.contract, cfg_match)
                                     res_guard = engine.place_protective_stop_order(
                                         symbol=cfg_key,
                                         action=close_action,
                                         quantity=abs(pos.position),
                                         stop_price=prot_stop,
-                                        sec_type=cfg_match["sec"]
+                                        sec_type=cfg_match["sec"],
+                                        contract=exact_contract,
                                     )
                                     if res_guard.get("success"):
                                         add_recent_log(
-                                            f"🛡️ 【裸倉守護完成】{cfg_key} 已掛妥 GTC 停損單 (Order ID {res_guard.get('order_id')} @ {res_guard.get('stop_price')}, outsideRth={res_guard.get('outsideRth')})"
+                                            f"🛡️ 【裸倉守護完成】{pos_local_sym} 已掛妥 GTC 停損單 (Order ID {res_guard.get('order_id')} @ {res_guard.get('stop_price')}, outsideRth={res_guard.get('outsideRth')})"
                                         )
                             continue
 
@@ -1149,28 +1246,30 @@ def run_daemon(interval_sec: int = 20, run_once: bool = False, port: int = 7497)
 
                     quiet_period = is_session_open_quiet_period(now)
 
-                    # 抓取當前帳戶持倉字典，支援【淨部位智能沖銷 (Netting Engine)】
+                    # 抓取當前帳戶持倉字典與精確合約明細 (按 conId 隔離，防止跨月期貨覆寫與誤平)
                     pos_dict = {}
+                    pos_entries_by_sym = {}
                     try:
                         current_positions = engine.ib.positions()
                         for p in current_positions:
                             if p.position == 0:
                                 continue
                             p_sym = p.contract.symbol
+                            qty_f = float(p.position)
+                            keys_to_register = []
                             if p.contract.secType in ["CONTFUT", "FUT"]:
-                                pos_dict[f"/{p_sym}"] = float(p.position)
-                                pos_dict[p_sym] = float(p.position)
+                                keys_to_register = [f"/{p_sym}", p_sym]
                                 if p_sym == "MJY":
-                                    pos_dict["/M6J"] = float(p.position)
-                                    pos_dict["M6J"] = float(p.position)
+                                    keys_to_register.extend(["/M6J", "M6J"])
                                 elif p_sym == "M6J":
-                                    pos_dict["/MJY"] = float(p.position)
-                                    pos_dict["MJY"] = float(p.position)
+                                    keys_to_register.extend(["/MJY", "MJY"])
                             elif p.contract.secType == "CASH":
-                                pos_dict[f"{p_sym}{p.contract.currency}"] = float(p.position)
-                                pos_dict[p_sym] = float(p.position)
+                                keys_to_register = [f"{p_sym}{p.contract.currency}", p_sym]
                             else:
-                                pos_dict[p_sym] = float(p.position)
+                                keys_to_register = [p_sym]
+                            for k_reg in keys_to_register:
+                                pos_dict[k_reg] = pos_dict.get(k_reg, 0.0) + qty_f
+                                pos_entries_by_sym.setdefault(k_reg, []).append((p.contract, qty_f))
                     except Exception as pos_e:
                         logger.warning(f"持倉字典抓取異常: {pos_e}")
 
@@ -1181,11 +1280,12 @@ def run_daemon(interval_sec: int = 20, run_once: bool = False, port: int = 7497)
                         # 方案 3：活躍時段過濾器 (Active Hours Filter)
                         allowed_sessions = cfg.get("allowed_sessions", ["US_RTH"])
                         if sess_code not in allowed_sessions:
-                            add_recent_log(f"⏸️ {sym} 非當前【{sess_name}】活躍標的 (策略僅限定在 {allowed_sessions} 開倉)，進入觀望。")
+                            if is_symbol_enabled_for_new_entries(sym, cfg):
+                                add_recent_log(f"⏸️ {sym} 非當前【{sess_name}】活躍標的 (策略僅限定在 {allowed_sessions} 開倉)，進入觀望。")
                             continue
 
                         # 美股指數期貨開盤前 10 分鐘靜默期保護 (22:30 ~ 22:40)
-                        if cfg.get("is_index") and quiet_period:
+                        if cfg.get("is_index") and quiet_period and is_symbol_enabled_for_new_entries(sym, cfg):
                             add_recent_log(f"⏳ 美股開盤前 10 分鐘靜默期 (22:30-22:40)，暫停 {sym} 開倉以規避流動性衝擊與滑價。")
                             continue
 
@@ -1201,70 +1301,75 @@ def run_daemon(interval_sec: int = 20, run_once: bool = False, port: int = 7497)
                             # NEUTRAL 震盪體制：嚴禁以宏觀新聞情緒強行開倉 (情緒僅透過 risk_multiplier 調節規模)
                             continue
 
-                        # 檢查當前實盤持倉，先執行【淨部位智能沖銷機制 (Position Netting)】(不受新開倉 ADX/配額阻擋，確保及時止損反向倉位)
+                        # 檢查當前實盤持倉（按精確合約 conId 逐筆檢視，杜絕跨月換倉日以次月合約重複沖銷舊月倉位）
+                        sym_pos_entries = pos_entries_by_sym.get(sym) or pos_entries_by_sym.get(sym_clean) or []
                         curr_pos = pos_dict.get(sym, 0.0) or pos_dict.get(sym_clean, 0.0)
 
-                        # Case 1: 目前持有多頭庫存 (curr_pos > 0)，但體制轉為空頭 (SELL)
-                        if curr_pos > 0 and action == "SELL":
-                            if (now - last_netting_times.get(sym, datetime.min)).total_seconds() < NETTING_COOLDOWN_SECONDS:
-                                continue
-                            add_recent_log(f"⚠️ 【淨部位智能沖銷】{sym} 體制轉為空頭 (BEAR)，但帳戶持有多頭庫存 {curr_pos} 口/股！")
-                            add_recent_log(f"🛑 立即撤銷 {sym} 現存掛單並送出市價平多單，杜絕逆勢鎖倉！")
-                            for ot in list(engine.ib.openTrades()):
-                                c_s = ot.contract.symbol
-                                sym_match = (c_s == sym_clean or f"/{c_s}" == sym or (sym == "/M6J" and c_s == "MJY"))
-                                order_cid = getattr(ot.order, "clientId", None)
-                                cid_ok = (engine.client_id == 0 or order_cid is None or order_cid == engine.client_id)
-                                if sym_match and cid_ok and ot.orderStatus.status in ("Submitted", "PreSubmitted"):
-                                    engine.ib.cancelOrder(ot.order)
-                            safe_sleep(0.5, engine)
-                            c_close = engine.make_contract(sym, cfg["sec"])
-                            close_order = MarketOrder("SELL", abs(curr_pos), tif="DAY")
-                            engine.ib.placeOrder(c_close, close_order)
-                            add_recent_log(f"✅ {sym} 多頭部位平倉單已送出 (Order ID {close_order.orderId})，淨敞口歸零。")
-                            last_order_times[sym] = now
-                            last_netting_times[sym] = now
-                            continue
-
-                        # Case 2: 目前持有多頭庫存 (curr_pos > 0)，且體制同為多頭 (BUY)
-                        elif curr_pos > 0 and action == "BUY":
-                            # 已順勢持有，由動態 ATR 保本止損保護，不重疊加倉
-                            continue
-
-                        # Case 3: 目前持有空頭庫存 (curr_pos < 0)，但體制轉為多頭 (BUY)
-                        elif curr_pos < 0 and action == "BUY":
-                            if (now - last_netting_times.get(sym, datetime.min)).total_seconds() < NETTING_COOLDOWN_SECONDS:
-                                continue
-                            add_recent_log(f"⚠️ 【淨部位智能沖銷】{sym} 體制轉為多頭 (BULL)，但帳戶持有空頭庫存 {abs(curr_pos)} 口/股！")
-                            add_recent_log(f"🛑 立即撤銷 {sym} 現存掛單並送出市價平空單，杜絕逆勢鎖倉！")
-                            for ot in list(engine.ib.openTrades()):
-                                c_s = ot.contract.symbol
-                                sym_match = (c_s == sym_clean or f"/{c_s}" == sym or (sym == "/M6J" and c_s == "MJY"))
-                                order_cid = getattr(ot.order, "clientId", None)
-                                cid_ok = (engine.client_id == 0 or order_cid is None or order_cid == engine.client_id)
-                                if sym_match and cid_ok and ot.orderStatus.status in ("Submitted", "PreSubmitted"):
-                                    engine.ib.cancelOrder(ot.order)
-                            safe_sleep(0.5, engine)
-                            c_close = engine.make_contract(sym, cfg["sec"])
-                            close_order = MarketOrder("BUY", abs(curr_pos), tif="DAY")
-                            engine.ib.placeOrder(c_close, close_order)
-                            add_recent_log(f"✅ {sym} 空頭部位平倉單已送出 (Order ID {close_order.orderId})，淨敞口歸零。")
-                            last_order_times[sym] = now
-                            last_netting_times[sym] = now
-                            continue
-
-                        # Case 4: 目前持有空頭庫存 (curr_pos < 0)，且體制同為空頭 (SELL)
-                        elif curr_pos < 0 and action == "SELL":
-                            # 已順勢持有，由動態 ATR 保本止損保護，不重疊加倉
+                        if sym_pos_entries:
+                            # 依實際持倉合約逐筆判定：若存在逆勢合約，僅針對該精確 conId 合約沖銷；順勢則續抱不加倉
+                            opposite_entries = [
+                                (pc, pq) for (pc, pq) in sym_pos_entries
+                                if (pq > 0 and action == "SELL") or (pq < 0 and action == "BUY")
+                            ]
+                            if opposite_entries:
+                                if (now - last_netting_times.get(sym, datetime.min)).total_seconds() < NETTING_COOLDOWN_SECONDS:
+                                    continue
+                                max_safe_net_qty = float(cfg.get("q_max", 5)) * 2.0
+                                for (pc, pq) in opposite_entries:
+                                    pc_local = getattr(pc, "localSymbol", "") or sym
+                                    pc_con_id = int(getattr(pc, "conId", 0) or 0)
+                                    if is_contract_expiring_today_or_past(pc, now):
+                                        add_recent_log(
+                                            f"🚨 【到期合約禁自動沖銷】{pc_local} (持有 {pq:+.0f}) 今日到期，跳過自動沖銷以防跨月誤單，請人工平倉！"
+                                        )
+                                        continue
+                                    if abs(pq) > max_safe_net_qty:
+                                        add_recent_log(
+                                            f"🚨 【異常大部位鎖定】{pc_local} (conId={pc_con_id}) 持有 {pq:+.0f} 遠超 q_max×2 ({max_safe_net_qty:.0f})，禁止自動市價沖銷，請人工處理！"
+                                        )
+                                        continue
+                                    close_side = "SELL" if pq > 0 else "BUY"
+                                    add_recent_log(
+                                        f"⚠️ 【淨部位智能沖銷】{pc_local} (conId={pc_con_id}) 體制轉為 {asset_regime}，"
+                                        f"撤銷該合約掛單並以原合約送出市價 {close_side} {abs(pq):.0f} 平倉！"
+                                    )
+                                    for ot in list(engine.ib.openTrades()):
+                                        ot_cid_con = int(getattr(ot.contract, "conId", 0) or 0)
+                                        con_match = (pc_con_id > 0 and ot_cid_con == pc_con_id) or (
+                                            pc_con_id == 0 and (ot.contract.symbol == sym_clean or f"/{ot.contract.symbol}" == sym)
+                                        )
+                                        order_cid = getattr(ot.order, "clientId", None)
+                                        cid_ok = (engine.client_id == 0 or order_cid is None or order_cid == engine.client_id)
+                                        if con_match and cid_ok and ot.orderStatus.status in ("Submitted", "PreSubmitted"):
+                                            engine.ib.cancelOrder(ot.order)
+                                    safe_sleep(0.5, engine)
+                                    c_close = prepare_position_contract_for_order(engine, pc, cfg)
+                                    close_order = MarketOrder(close_side, abs(pq), tif="DAY")
+                                    engine.ib.placeOrder(c_close, close_order)
+                                    add_recent_log(
+                                        f"✅ {pc_local} 原合約平倉單已送出 ({close_side} {abs(pq):.0f}, Order ID {close_order.orderId})。"
+                                    )
+                                last_order_times[sym] = now
+                                last_netting_times[sym] = now
+                            # 只要該標的仍有在倉部位（無論順勢續抱或剛處理完沖銷/異常鎖定），絕不進入新開倉邏輯
                             continue
 
                         # === 以下僅針對新開倉 (curr_pos == 0) 執行嚴格濾網 ===
-                        # 1. 全品種 15M ADX >= 20 震盪濾網 (阻斷 /MES, /M2K 等無趨勢反覆洗盤失血)
+                        # 0. 標的池收斂開關 (v1.25.0)：暫停高摩擦/顯著負期望標的開新倉，但在倉部位仍受上方淨部位沖銷與保本停損保護
+                        if not is_symbol_enabled_for_new_entries(sym, cfg):
+                            continue
+
+                        # 1. 全品種 15M ADX >= 20 震盪濾網 (阻斷無趨勢反覆洗盤失血)
                         if eff_adx < ADX_MIN_THRESHOLD:
                             add_recent_log(f"⚠️ {sym} 15M ADX ({eff_adx:.1f}) < {ADX_MIN_THRESHOLD}，處於無趨勢震盪區間，禁止新開倉！")
                             continue
 
-                        # 2. 美股現股/ETF (TLT) 收盤前 60 分鐘禁開新倉 (04:00~05:00 TST)，杜絕隔夜裸倉跳空
+                        # 2. 週末休市前夕禁開新倉保護窗 (台北時間週六 03:00~05:00)，防止抱倉承受 48 小時週末跳空風險
+                        if is_weekend_entry_cutoff(now):
+                            add_recent_log(f"⏳ 進入週末收盤前保護窗 (週六 03:00-05:00 TST)，禁止 {sym} 開立新倉以規避週末跳空風險。")
+                            continue
+
+                        # 3. 美股現股/ETF (TLT) 收盤前 60 分鐘禁開新倉 (04:00~05:00 TST)，杜絕隔夜裸倉跳空
                         if cfg.get("sec") == "STK" and is_equity_close_cutoff(now):
                             add_recent_log(f"⏳ {sym} 進入美股收盤前 60 分鐘保護窗 (04:00-05:00 TST)，禁止新開現股倉以避免隔夜跳空。")
                             continue

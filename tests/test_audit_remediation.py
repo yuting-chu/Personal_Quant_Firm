@@ -747,6 +747,71 @@ class TestWeeklyAuditP0P1P2Fixes(unittest.TestCase):
         self.assertFalse(is_flat_orphan_standalone_stop(active_pos_stop, {"TLT"}, 401))
         self.assertFalse(is_flat_orphan_standalone_stop(foreign_stop, {"TLT"}, 401))
 
+    def test_phase_b_focus_universe_us_rth_and_weekend_cutoff(self):
+        """驗證 v1.25.0 階段一收斂：僅啟用 4 檔正交主力開新倉、/MCL與/MGC限定US_RTH、週六03-05週末跳空防呆"""
+        from scripts.daemon_auto_trader import (
+            ASSET_CONFIG,
+            is_symbol_enabled_for_new_entries,
+            is_weekend_entry_cutoff,
+        )
+
+        # 1. 4 檔正交主力啟用開新倉，5 檔高摩擦/顯著負期望標的暫停開新倉（但規格保留於 ASSET_CONFIG）
+        for active_sym in ["/MCL", "/M2K", "/MGC", "TLT"]:
+            self.assertIn(active_sym, ASSET_CONFIG)
+            self.assertTrue(is_symbol_enabled_for_new_entries(active_sym))
+            self.assertEqual(ASSET_CONFIG[active_sym]["allowed_sessions"], ["US_RTH"])
+
+        for paused_sym in ["/MES", "/MNQ", "/MBT", "/M6E", "/M6J"]:
+            self.assertIn(paused_sym, ASSET_CONFIG)
+            self.assertFalse(is_symbol_enabled_for_new_entries(paused_sym))
+
+        # 2. 週末跳空防護窗：僅台北時間週六 (weekday==5) 03:00 ~ 05:00 禁止開新倉
+        self.assertFalse(is_weekend_entry_cutoff(datetime(2026, 12, 19, 2, 59)))  # 週六 02:59 允許
+        self.assertTrue(is_weekend_entry_cutoff(datetime(2026, 12, 19, 3, 0)))    # 週六 03:00 禁止
+        self.assertTrue(is_weekend_entry_cutoff(datetime(2026, 12, 19, 4, 30)))   # 週六 04:30 禁止
+        self.assertFalse(is_weekend_entry_cutoff(datetime(2026, 12, 19, 5, 0)))   # 週六 05:00 已由 WEEKEND_CLOSED 接管
+        self.assertFalse(is_weekend_entry_cutoff(datetime(2026, 12, 18, 4, 0)))   # 週五 04:00 (非週末前夕) 允許期貨
+
+    def test_contract_rollover_conid_isolation(self):
+        """P0 回歸測試：期貨換月日嚴格以 conId 隔離停損核對與到期合約防護，杜絕跨月對次月合約爆倉"""
+        from scripts.daemon_auto_trader import (
+            is_contract_expiring_today_or_past,
+            is_matching_stop_for_position,
+        )
+
+        class _Con:
+            def __init__(self, cid, sym, sec="FUT", exp="20270119"):
+                self.conId = cid
+                self.symbol = sym
+                self.secType = sec
+                self.lastTradeDateOrContractMonth = exp
+
+        class _Ord:
+            def __init__(self, action):
+                self.action = action
+
+        class _Tr:
+            def __init__(self, con, action):
+                self.contract = con
+                self.order = _Ord(action)
+
+        mclf7 = _Con(666754638, "MCL", "FUT", "20261218")
+        mclg7 = _Con(666754640, "MCL", "FUT", "20270119")
+        tlt_stk = _Con(15547841, "TLT", "STK", "")
+
+        # 1. 到期日偵測：2026-12-18 當天 MCLF7 必須標記為到期，MCLG7 與 TLT 不可誤判
+        ref_today = datetime(2026, 12, 18, 21, 30)
+        self.assertTrue(is_contract_expiring_today_or_past(mclf7, ref_today))
+        self.assertFalse(is_contract_expiring_today_or_past(mclg7, ref_today))
+        self.assertFalse(is_contract_expiring_today_or_past(tlt_stk, ref_today))
+
+        # 2. conId 嚴格隔離：掛在次月 MCLG7 的 SELL 停損單絕不可被誤認為保護舊月 MCLF7
+        stop_on_mclg7 = _Tr(mclg7, "SELL")
+        stop_on_mclf7 = _Tr(mclf7, "SELL")
+        self.assertFalse(is_matching_stop_for_position(stop_on_mclg7, mclf7, "SELL"))
+        self.assertTrue(is_matching_stop_for_position(stop_on_mclf7, mclf7, "SELL"))
+        self.assertFalse(is_matching_stop_for_position(stop_on_mclg7, mclg7, "BUY"))
+
 
 if __name__ == "__main__":
     unittest.main()
