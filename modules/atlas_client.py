@@ -20,13 +20,14 @@ Personal Quant Firm | Tech Supply Chain Atlas 唯讀投研轉接器 (Read-Only A
      `CYCLICAL_PEAK_TRAP`（景氣高點低本益比陷阱）與跨週期營益率對照。
 """
 
+import http.client
 import json
 import logging
 import os
 import re
 import sqlite3
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 from urllib import error as url_error
 from urllib import parse as url_parse
 from urllib import request as url_request
@@ -44,16 +45,28 @@ DEFAULT_ATLAS_DB_PATH: str = os.environ.get(
 
 DEFAULT_HTTP_TIMEOUT_SEC: float = 2.5
 
-# 明確排除之總經期貨、外匯、大宗商品、公債與寬基/板塊 ETF（不可硬塞進實體供應鏈 X-Ray）
+# 明確排除之總經期貨、外匯、大宗商品、公債與寬基/板塊/主題 ETF（與 Atlas MACRO_EXCLUSION_SYMBOLS 同步，不可硬塞進實體供應鏈 X-Ray）
 NON_SUPPLY_CHAIN_EXCLUSIONS = {
-    "MES", "MNQ", "M2K", "MYM", "ES", "NQ", "RTY", "YM",
-    "MGC", "GC", "SI", "HG", "MCL", "CL", "NG", "MBT", "BTC", "ETH",
-    "M6E", "6E", "M6J", "MJY", "6J", "M6B", "6B", "M6A", "6A",
-    "EURUSD", "USDJPY", "GBPUSD", "AUDUSD", "USDCNH", "DXY", "UUP",
-    "TLT", "IEF", "SHY", "BND", "AGG", "LQD", "HYG", "TIP",
-    "GLD", "IAU", "SLV", "USO", "UNG", "DBC",
-    "SPY", "QQQ", "DIA", "IWM", "VTI", "VOO", "EEM", "EFA", "VIX", "UVXY",
+    # CME Micro & E-mini 期貨代碼
+    "MES", "MNQ", "M2K", "MYM", "MGC", "MCL", "MBT", "MET",
+    "M6J", "MJY", "M6E", "M6B", "M6A", "M6C", "M6S",
+    "ES", "NQ", "RTY", "YM", "GC", "CL", "SI", "NG", "HG",
+    "ZB", "ZN", "ZF", "ZT", "6J", "6E", "6B", "6A", "6C", "DX", "DXY", "VX", "VIX",
+    # 外匯現貨與貨幣代碼
+    "EURUSD", "USDJPY", "GBPUSD", "AUDUSD", "USDCNH",
+    "USD", "TWD", "JPY", "EUR", "GBP", "CNY", "KRW",
+    # 美國公債、信用債、貨幣市場與商品 ETF
+    "TLT", "IEF", "IEI", "SHY", "BIL", "SGOV", "BND", "AGG", "LQD", "HYG", "TIP",
+    "GLD", "IAU", "SLV", "USO", "UNG", "DBC", "PDBC", "UUP", "FXE", "FXY", "FXB",
+    # 美股/全球寬基指數、產業、主題與槓桿 ETF
+    "SPY", "IVV", "VOO", "VTI", "QQQ", "QQQM", "DIA", "IWM", "MDY",
+    "VT", "VEA", "VWO", "EEM", "EFA", "EWJ", "EWT", "EWY", "FXI", "KWEB",
     "XLK", "XLC", "XLY", "XLF", "XLI", "XLV", "XLP", "XLE", "XLB", "XLRE", "XLU",
+    "SMH", "SOXX", "SOXL", "SOXS", "TQQQ", "SQQQ", "SPXL", "SPXS", "UVXY", "VXX",
+    # 加密貨幣現貨/ETF
+    "IBIT", "FBTC", "BITO", "BTC", "ETH", "BTC-USD", "ETH-USD",
+    # 台灣寬基/高股息 ETF
+    "0050", "0050.TW", "0056", "0056.TW", "00878", "00878.TW", "006208", "006208.TW",
 }
 
 # 美股 ADR / 跨市場別名 / 多事業部主節點固定映射（避免重複代碼誤對內部部門）
@@ -85,6 +98,8 @@ US_ADR_AND_ALIAS_TO_NODE: Dict[str, str] = {
     "2382": "COMP_QUANTA",
     "6669": "COMP_WIWYNN",
     "2059": "COMP_KING_SLIDE",
+    "2383": "COMP_EMC",             # 台光電 2383.TW
+    "2368": "COMP_GCE",             # 金像電 2368.TW
 }
 
 # 內建組合範本（與 Atlas /api/v1/portfolio/presets 完全一致，供離線降級或介面預選）
@@ -134,6 +149,210 @@ _ENTITY_SCOPE_PRIORITY = {
 
 _ADVERSE_GEOPOLITICAL_STATUSES = {"EXPORT_CONTROLLED", "ENTITY_LIST"}
 
+# Phase 6 動態季報景氣拐點分類優先序與中文標籤（與 Atlas /api/v1/briefing 完全對齊）
+CYCLE_PHASE_PRIORITY: Tuple[str, ...] = (
+    "PEAK_ROLLOVER_ALERT",
+    "INVENTORY_BUILD_WATCH",
+    "LATE_CYCLE_EXPANSION",
+    "TROUGH_DESTOCKING",
+    "HEALTHY_UPCYCLE",
+    "NEUTRAL_STABLE",
+    "INSUFFICIENT_QUARTERLY_DATA",
+)
+
+CYCLE_PHASE_ZH: Dict[str, str] = {
+    "PEAK_ROLLOVER_ALERT": "見頂反轉警戒",
+    "LATE_CYCLE_EXPANSION": "高檔擴張(仍緊)",
+    "INVENTORY_BUILD_WATCH": "庫存堆積觀察",
+    "TROUGH_DESTOCKING": "低谷去庫存築底",
+    "HEALTHY_UPCYCLE": "健康成長擴張",
+    "NEUTRAL_STABLE": "穩健常態",
+    "INSUFFICIENT_QUARTERLY_DATA": "無季報資料",
+}
+
+# Phase 5/7 內建唯讀宏觀價格／關稅／匯率成本傳導預設情境（對應 POST /api/v1/simulate/price-shock）
+BUILTIN_PRICE_SHOCK_SCENARIOS: Dict[str, Dict[str, Any]] = {
+    "jpy_carry_unwind_15pct": {
+        "title_zh": "日圓急升 15%（USD/JPY 套息拆倉，30% 避險）",
+        "payload": {
+            "shock_mode": "fx_appreciation",
+            "appreciating_currency_countries": ["JP"],
+            "fx_appreciation_pct": 15.0,
+            "fx_hedge_ratio": 0.30,
+            "pass_through_regime": "pricing_power",
+            "margin_basis": "ttm",
+            "max_depth": 5,
+            "scenario_label": "日圓急升 15%（USD/JPY 套息拆倉，30% 避險）",
+            "log_to_db": False,
+        },
+    },
+    "us_tariff_tw_semi_25pct": {
+        "title_zh": "美國對台半導體 25% 關稅",
+        "payload": {
+            "shock_mode": "bilateral_tariff",
+            "origin_countries": ["TW"],
+            "destination_countries": ["US"],
+            "tariff_rate_pct": 25.0,
+            "pass_through_regime": "pricing_power",
+            "margin_basis": "ttm",
+            "max_depth": 5,
+            "scenario_label": "美國對台半導體 25% 關稅",
+            "log_to_db": False,
+        },
+    },
+}
+
+_PHASE6_OPTIONAL_COLUMNS: Tuple[str, ...] = (
+    "cycle_phase",
+    "om_qoq_bps",
+    "gm_qoq_bps",
+    "dio_qoq_delta_days",
+    "inventory_rev_divergence_pp",
+    "cycle_signal_note",
+)
+
+
+def _normalize_cycle_phase_counts(raw: Optional[Dict[str, Any]]) -> Dict[str, int]:
+    """確保 7 大動態景氣週期階段計數鍵值齊全且為整數。"""
+    counts: Dict[str, int] = {phase: 0 for phase in CYCLE_PHASE_PRIORITY}
+    if isinstance(raw, dict):
+        for k, v in raw.items():
+            try:
+                counts[str(k)] = int(v or 0)
+            except (TypeError, ValueError):
+                counts[str(k)] = 0
+    return counts
+
+
+def _normalize_cycle_alert_item(item: Dict[str, Any]) -> Dict[str, Any]:
+    """標準化 PEAK_ROLLOVER_ALERT / TROUGH_DESTOCKING 拐點企業摘要項目。"""
+    return {
+        "node_id": item.get("node_id"),
+        "name_zh": item.get("name_zh") or item.get("node_id"),
+        "ticker": item.get("ticker") or "-",
+        "cycle_phase": str(item.get("cycle_phase") or "INSUFFICIENT_QUARTERLY_DATA"),
+        "om_qoq_bps": _safe_float(item.get("om_qoq_bps")),
+        "gm_qoq_bps": _safe_float(item.get("gm_qoq_bps")),
+        "dio_qoq_delta_days": _safe_float(item.get("dio_qoq_delta_days")),
+        "inventory_rev_divergence_pp": _safe_float(item.get("inventory_rev_divergence_pp")),
+        "cycle_signal_note": item.get("cycle_signal_note"),
+        "market_cap_usd_bil": _safe_float(item.get("market_cap_usd_bil")),
+    }
+
+
+def _mcap_desc_sort_key(item: Dict[str, Any]) -> Tuple[int, float, str]:
+    mcap = item.get("market_cap_usd_bil")
+    return (
+        1 if mcap is None else 0,
+        -(float(mcap) if mcap is not None else 0.0),
+        str(item.get("node_id") or ""),
+    )
+
+
+def _normalize_briefing_restrictions_summary(raw: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    """
+    將 Atlas /api/v1/briefing 回傳之 restrictions_summary 標準化為與舊版完全相容之格式：
+    - by_corridor 統一轉為 {"US→CN": 24, ...} 字典（支援輸入為 list[dict] 或 dict）
+    - top_restricted_nodes 補齊 count / latest_date / sample_rule 欄位
+    """
+    if not isinstance(raw, dict):
+        return {"total_count": 0, "by_corridor": {}, "top_restricted_nodes": []}
+
+    raw_corr = raw.get("by_corridor")
+    by_corridor: Dict[str, int] = {}
+    if isinstance(raw_corr, dict):
+        for k, v in raw_corr.items():
+            try:
+                by_corridor[str(k)] = int(v or 0)
+            except (TypeError, ValueError):
+                pass
+    elif isinstance(raw_corr, list):
+        for entry in raw_corr:
+            if not isinstance(entry, dict):
+                continue
+            reg = str(entry.get("regulating_country") or "").strip().upper()
+            tgt = str(entry.get("target_country") or "").strip().upper()
+            if reg and tgt:
+                key = f"{reg}→{tgt}"
+            else:
+                key = str(entry.get("corridor") or "UNKNOWN").replace("->", "→")
+            try:
+                by_corridor[key] = int(entry.get("count") or 0)
+            except (TypeError, ValueError):
+                by_corridor[key] = 0
+
+    top_nodes: List[Dict[str, Any]] = []
+    for node_entry in raw.get("top_restricted_nodes") or []:
+        if not isinstance(node_entry, dict):
+            continue
+        cnt = (
+            node_entry.get("count")
+            if node_entry.get("count") is not None
+            else node_entry.get("restriction_count")
+        )
+        rules = node_entry.get("rule_names") or []
+        sample_rule = node_entry.get("sample_rule") or (str(rules[0]) if rules else "")
+        top_nodes.append(
+            {
+                "node_id": str(node_entry.get("node_id") or ""),
+                "name_zh": node_entry.get("name_zh") or node_entry.get("node_id") or "",
+                "count": int(cnt or 0),
+                "latest_date": str(
+                    node_entry.get("latest_date") or node_entry.get("latest_effective_date") or ""
+                ),
+                "sample_rule": str(sample_rule),
+            }
+        )
+
+    total_cnt = raw.get("total_count")
+    if total_cnt is None:
+        total_cnt = sum(by_corridor.values())
+
+    return {
+        "total_count": int(total_cnt or 0),
+        "by_corridor": by_corridor,
+        "top_restricted_nodes": top_nodes[:6],
+    }
+
+
+def _build_cycle_scatter_points_from_radar(radar_rows: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """自 /api/v1/valuation/radar 項目建構純業務估值防呆散點資料（供 tab_industry 繪圖）。"""
+    points: List[Dict[str, Any]] = []
+    for r in radar_rows:
+        scope = str(r.get("valuation_scope") or "").upper()
+        if scope != "STANDALONE_EQUITY":
+            continue
+        pos_52w = _safe_float(r.get("price_52w_position_pct"))
+        eff_om = _safe_float(
+            r.get("effective_operating_margin_pct")
+            if r.get("effective_operating_margin_pct") is not None
+            else r.get("operating_margin_pct")
+        )
+        ttc_om = _safe_float(r.get("through_the_cycle_om_pct"))
+        if pos_52w is None or eff_om is None or ttc_om is None:
+            continue
+        geo = str(r.get("geopolitical_status") or "").upper()
+        points.append(
+            {
+                "node_id": r.get("node_id"),
+                "name_zh": r.get("name_zh"),
+                "ticker": r.get("ticker") or "-",
+                "subsector_name_zh": r.get("subsector_name_zh") or "-",
+                "market_cap_usd_bil": _safe_float(r.get("market_cap_usd_bil")),
+                "price_52w_position_pct": round(pos_52w, 2),
+                "effective_operating_margin_pct": round(eff_om, 2),
+                "through_the_cycle_om_pct": round(ttc_om, 2),
+                "om_spread_pp": round(eff_om - ttc_om, 2),
+                "trailing_pe": _safe_float(r.get("trailing_pe")),
+                "forward_pe": _safe_float(r.get("forward_pe")),
+                "cyclical_peak_trap": bool(r.get("cyclical_peak_trap")),
+                "geopolitical_status": geo or "CLEAN",
+                "cycle_phase": str(r.get("cycle_phase") or "INSUFFICIENT_QUARTERLY_DATA"),
+            }
+        )
+    points.sort(key=_mcap_desc_sort_key)
+    return points
+
 
 def _safe_float(val: Any) -> Optional[float]:
     if val is None or val == "":
@@ -167,7 +386,14 @@ def _http_json_request(
                 return None
             raw = resp.read().decode("utf-8", errors="replace")
             return json.loads(raw)
-    except (url_error.URLError, TimeoutError, OSError, json.JSONDecodeError, ValueError) as exc:
+    except (
+        url_error.URLError,
+        http.client.HTTPException,
+        TimeoutError,
+        OSError,
+        json.JSONDecodeError,
+        ValueError,
+    ) as exc:
         logger.debug("Atlas HTTP request failed (%s %s): %s", method, url, exc)
         return None
 
@@ -263,18 +489,37 @@ def _load_node_catalog_from_http(
 
 
 def _build_ticker_lookup(catalog: Dict[str, Dict[str, Any]]) -> Dict[str, str]:
-    """依優先序 (CONSOLIDATED > BUSINESS_UNIT > INTERNAL_DIVISION) 建立大寫 ticker -> node_id 對照表。"""
-    lookup: Dict[str, Tuple[int, str]] = {}
+    """
+    依優先序 (CONSOLIDATED > BUSINESS_UNIT > INTERNAL_DIVISION) 建立大寫 ticker -> node_id 對照表，
+    並自動為 4 碼台股 `.TW` / `.TWO` 代碼建立裸碼對應（精確代碼優先於裸碼）。
+    """
+    exact_lookup: Dict[str, Tuple[int, str]] = {}
+    tw_bare_lookup: Dict[str, Tuple[int, str]] = {}
     for nid, info in catalog.items():
         raw_ticker = str(info.get("ticker") or "").strip().upper()
         if not raw_ticker or raw_ticker == "PRIVATE":
             continue
         scope = str(info.get("entity_scope") or "CONSOLIDATED").upper()
         priority = _ENTITY_SCOPE_PRIORITY.get(scope, 0)
-        prev = lookup.get(raw_ticker)
+        prev = exact_lookup.get(raw_ticker)
         if prev is None or priority > prev[0] or (priority == prev[0] and nid < prev[1]):
-            lookup[raw_ticker] = (priority, nid)
-    return {t: pair[1] for t, pair in lookup.items()}
+            exact_lookup[raw_ticker] = (priority, nid)
+
+        if raw_ticker.endswith(".TW") or raw_ticker.endswith(".TWO"):
+            bare_tw = raw_ticker.split(".", 1)[0]
+            if len(bare_tw) == 4 and bare_tw.isdigit():
+                prev_bare = tw_bare_lookup.get(bare_tw)
+                if (
+                    prev_bare is None
+                    or priority > prev_bare[0]
+                    or (priority == prev_bare[0] and nid < prev_bare[1])
+                ):
+                    tw_bare_lookup[bare_tw] = (priority, nid)
+
+    merged: Dict[str, str] = {t: pair[1] for t, pair in tw_bare_lookup.items()}
+    for t, pair in exact_lookup.items():
+        merged[t] = pair[1]
+    return merged
 
 
 def parse_watchlist_input(raw_text: str) -> List[Dict[str, Any]]:
@@ -303,14 +548,16 @@ def parse_watchlist_input(raw_text: str) -> List[Dict[str, Any]]:
 
 
 def is_non_supply_chain_macro_asset(symbol: str, sec_type: str = "") -> bool:
-    """判斷標的是否屬於應排除之總經期貨、外匯、公債或指數 ETF。"""
+    """判斷標的是否屬於應排除之總經期貨、外匯、公債或指數/主題 ETF（與 Atlas 排除規則同步）。"""
     st_upper = str(sec_type or "").strip().upper()
     if st_upper and st_upper not in ("STK", "EQUITY", "STOCK"):
         return True
     raw = str(symbol or "").strip().upper()
     if not raw:
         return True
-    if raw.startswith("/"):
+    if raw.startswith("/") or raw.startswith("^"):
+        return True
+    if raw.endswith("=F") or raw.endswith("=X"):
         return True
     clean = raw.lstrip("/")
     return clean in NON_SUPPLY_CHAIN_EXCLUSIONS
@@ -378,6 +625,9 @@ def map_holdings_to_atlas_nodes(
                     mapping_notes.append("005930.KS → COMP_SAMSUNG_MEMORY (記憶體主體預設)")
             elif sym_upper in ticker_lookup:
                 resolved_node_id = ticker_lookup[sym_upper]
+                db_ticker = catalog[resolved_node_id].get("ticker")
+                if db_ticker and str(db_ticker).upper() != sym_upper:
+                    mapping_notes.append(f"{sym_upper} → {resolved_node_id} ({db_ticker})")
 
         if not resolved_node_id or resolved_node_id not in catalog:
             unmatched_equities.append(
@@ -385,7 +635,7 @@ def map_holdings_to_atlas_nodes(
                     "symbol": raw_sym,
                     "sec_type": sec_type or "STK",
                     "raw_weight": weight_val,
-                    "reason": "未收錄於 Atlas 101 家半導體/AI 硬體實體供應鏈節點",
+                    "reason": f"未收錄於 Atlas {len(catalog)} 家半導體/AI 硬體實體供應鏈節點",
                 }
             )
             continue
@@ -523,9 +773,210 @@ def _build_briefing_from_http(
     top_n_bottlenecks: int,
 ) -> Optional[Dict[str, Any]]:
     health = _http_json_request(base_url, "/api/v1/health", timeout=timeout)
-    if not health or health.get("status") != "ok":
+    if not isinstance(health, dict) or str(health.get("status") or "").strip().lower() not in ("ok", "healthy"):
         return None
+    db_health = health.get("database")
+    if isinstance(db_health, dict) and db_health.get("status") is not None:
+        if str(db_health.get("status")).strip().lower() not in ("ok", "healthy"):
+            return None
 
+    db_meta = health.get("database") or {}
+
+    # 快速 1-shot 路徑：優先呼叫 Atlas Phase 5/6 快取端點 /api/v1/briefing + /api/v1/valuation/radar?pure_play_only=true
+    brief_resp = _http_json_request(
+        base_url,
+        f"/api/v1/briefing?top_n={int(top_n_bottlenecks)}&margin_basis=ttm",
+        timeout=timeout,
+    )
+    if (
+        isinstance(brief_resp, dict)
+        and brief_resp.get("status") == "success"
+        and isinstance(brief_resp.get("data"), dict)
+    ):
+        bdata = brief_resp["data"]
+        radar_pure_resp = _http_json_request(
+            base_url, "/api/v1/valuation/radar?pure_play_only=true", timeout=timeout
+        )
+        radar_pure_rows = (
+            (radar_pure_resp.get("data") or [])
+            if (isinstance(radar_pure_resp, dict) and radar_pure_resp.get("status") == "success")
+            else []
+        )
+        radar_pure_summary = (
+            (radar_pure_resp.get("summary") or {})
+            if (isinstance(radar_pure_resp, dict) and radar_pure_resp.get("status") == "success")
+            else {}
+        )
+        radar_by_id = {str(r.get("node_id")): r for r in radar_pure_rows if r.get("node_id")}
+
+        top_bottlenecks: List[Dict[str, Any]] = []
+        for entry in (bdata.get("top_bottlenecks") or [])[:top_n_bottlenecks]:
+            nid = str(entry.get("node_id") or "")
+            meta = radar_by_id.get(nid, {})
+            top_bottlenecks.append(
+                {
+                    "node_id": nid,
+                    "name_zh": entry.get("name_zh") or meta.get("name_zh") or nid,
+                    "ticker": entry.get("ticker") or meta.get("ticker") or "-",
+                    "layer_id": entry.get("layer_id") or meta.get("layer_id"),
+                    "spillover_value_added_loss_bil": _safe_float(
+                        entry.get("spillover_value_added_loss_bil")
+                    ),
+                    "systemic_value_added_loss_bil": _safe_float(
+                        entry.get("systemic_value_added_loss_bil")
+                    ),
+                    "downstream_affected_count": int(entry.get("downstream_affected_count") or 0),
+                    "ghosh_linear_multiplier": _safe_float(entry.get("ghosh_linear_multiplier")),
+                    "metric_type": "ghosh_spillover_vaar",
+                }
+            )
+
+        standalone_traps: List[Dict[str, Any]] = []
+        for t in bdata.get("cyclical_peak_traps") or []:
+            nid = str(t.get("node_id") or "")
+            rm = radar_by_id.get(nid, {})
+            eff_om_raw = (
+                t.get("effective_operating_margin_pct")
+                if t.get("effective_operating_margin_pct") is not None
+                else (
+                    rm.get("effective_operating_margin_pct")
+                    if rm.get("effective_operating_margin_pct") is not None
+                    else t.get("operating_margin_pct")
+                )
+            )
+            geo = str(t.get("geopolitical_status") or rm.get("geopolitical_status") or "CLEAN").upper()
+            standalone_traps.append(
+                {
+                    "node_id": nid,
+                    "name_zh": t.get("name_zh") or rm.get("name_zh") or nid,
+                    "ticker": t.get("ticker") or rm.get("ticker") or "-",
+                    "market_cap_usd_bil": _safe_float(t.get("market_cap_usd_bil")),
+                    "trailing_pe": _safe_float(t.get("trailing_pe")),
+                    "forward_pe": _safe_float(t.get("forward_pe")),
+                    "price_52w_position_pct": _safe_float(t.get("price_52w_position_pct")),
+                    "effective_operating_margin_pct": _safe_float(eff_om_raw),
+                    "through_the_cycle_om_pct": _safe_float(t.get("through_the_cycle_om_pct")),
+                    "spillover_value_added_loss_bil": _safe_float(
+                        t.get("spillover_value_added_loss_bil")
+                    ),
+                    "geopolitical_status": geo or "CLEAN",
+                    "cycle_phase": str(
+                        t.get("cycle_phase") or rm.get("cycle_phase") or "INSUFFICIENT_QUARTERLY_DATA"
+                    ),
+                    "om_qoq_bps": _safe_float(
+                        t.get("om_qoq_bps") if t.get("om_qoq_bps") is not None else rm.get("om_qoq_bps")
+                    ),
+                    "gm_qoq_bps": _safe_float(
+                        t.get("gm_qoq_bps") if t.get("gm_qoq_bps") is not None else rm.get("gm_qoq_bps")
+                    ),
+                    "dio_qoq_delta_days": _safe_float(
+                        t.get("dio_qoq_delta_days")
+                        if t.get("dio_qoq_delta_days") is not None
+                        else rm.get("dio_qoq_delta_days")
+                    ),
+                    "inventory_rev_divergence_pp": _safe_float(
+                        t.get("inventory_rev_divergence_pp")
+                        if t.get("inventory_rev_divergence_pp") is not None
+                        else rm.get("inventory_rev_divergence_pp")
+                    ),
+                    "cycle_signal_note": t.get("cycle_signal_note") or rm.get("cycle_signal_note"),
+                }
+            )
+        standalone_traps.sort(key=_mcap_desc_sort_key)
+
+        peak_rollover_alerts = [
+            _normalize_cycle_alert_item(item)
+            for item in (bdata.get("peak_rollover_alerts") or [])[:5]
+        ]
+        trough_destocking_candidates = [
+            _normalize_cycle_alert_item(item)
+            for item in (bdata.get("trough_destocking_candidates") or [])[:5]
+        ]
+
+        cycle_scatter_points = _build_cycle_scatter_points_from_radar(radar_pure_rows)
+
+        raw_extremes = bdata.get("valuation_extremes") or {}
+        high_52w = [
+            {
+                "node_id": x.get("node_id"),
+                "name_zh": x.get("name_zh"),
+                "ticker": x.get("ticker") or "-",
+                "price_52w_position_pct": _safe_float(x.get("price_52w_position_pct")),
+                "forward_pe": _safe_float(x.get("forward_pe")),
+                "cyclical_peak_trap": bool(x.get("cyclical_peak_trap")),
+            }
+            for x in (raw_extremes.get("high_52w") or [])[:3]
+        ]
+        low_52w = [
+            {
+                "node_id": x.get("node_id"),
+                "name_zh": x.get("name_zh"),
+                "ticker": x.get("ticker") or "-",
+                "price_52w_position_pct": _safe_float(x.get("price_52w_position_pct")),
+                "forward_pe": _safe_float(x.get("forward_pe")),
+                "cyclical_peak_trap": bool(x.get("cyclical_peak_trap")),
+            }
+            for x in (raw_extremes.get("low_52w") or [])[:3]
+        ]
+
+        rest_summary = _normalize_briefing_restrictions_summary(bdata.get("restrictions_summary"))
+        raw_stats = bdata.get("universe_stats") or {}
+        cycle_phase_counts = _normalize_cycle_phase_counts(raw_stats.get("cycle_phase_counts"))
+        as_of_date = (
+            bdata.get("as_of_date")
+            or bdata.get("fetched_at_latest")
+            or radar_pure_summary.get("as_of_date")
+            or "N/A"
+        )
+
+        return {
+            "available": True,
+            "source_mode": "http_live",
+            "source_label": "Atlas Live HTTP API (1-Shot 快取簡報 + 共單調 Ghosh 引擎)",
+            "as_of_date": as_of_date,
+            "universe_stats": {
+                "total_nodes": int(raw_stats.get("total_nodes") or db_meta.get("nodes") or 0),
+                "total_edges": int(raw_stats.get("total_edges") or db_meta.get("edges") or 0),
+                "pure_play_count": int(
+                    raw_stats.get("pure_play_count")
+                    or radar_pure_summary.get("pure_play_count")
+                    or len(cycle_scatter_points)
+                ),
+                "cyclical_trap_standalone_count": int(
+                    raw_stats.get("cyclical_trap_standalone_count")
+                    if raw_stats.get("cyclical_trap_standalone_count") is not None
+                    else len(standalone_traps)
+                ),
+                "cyclical_trap_parent_count": int(raw_stats.get("cyclical_trap_parent_count") or 0),
+                "export_controlled_nodes_count": int(
+                    raw_stats.get("export_controlled_nodes_count") or 0
+                ),
+                "entity_list_nodes_count": int(raw_stats.get("entity_list_nodes_count") or 0),
+                "restrictions_count": int(
+                    raw_stats.get("restrictions_count")
+                    if raw_stats.get("restrictions_count") is not None
+                    else rest_summary["total_count"]
+                ),
+                "cycle_phase_counts": cycle_phase_counts,
+            },
+            "top_bottlenecks": top_bottlenecks,
+            "cyclical_peak_traps": standalone_traps,
+            "peak_rollover_alerts": peak_rollover_alerts,
+            "trough_destocking_candidates": trough_destocking_candidates,
+            "cycle_scatter_points": cycle_scatter_points,
+            "valuation_extremes": {
+                "high_52w": high_52w,
+                "low_52w": low_52w,
+            },
+            "restrictions_summary": rest_summary,
+            "caveat": (
+                f"數據取自 Atlas Live API /api/v1/briefing（財報/估值基準時間：{as_of_date}）；"
+                "瓶頸外溢損失為 50% 產能衝擊 × 90 天 TTM 口徑之共單調 Ghosh 模擬估計，"
+                "並整合 Phase 6 季報基本面拐點分類。"
+            ),
+        }
+
+    # 向下相容降級路徑：若舊版 Atlas 尚未提供 /api/v1/briefing，無縫回退至 3-call 組裝
     radar_resp = _http_json_request(
         base_url, "/api/v1/valuation/radar?pure_play_only=false", timeout=timeout
     )
@@ -549,7 +1000,7 @@ def _build_briefing_from_http(
     radar_by_id = {str(r.get("node_id")): r for r in radar_rows if r.get("node_id")}
 
     # 1. Top N 系統性實體瓶頸（共單調 Ghosh 90d/50% 外溢 VAaR）
-    top_bottlenecks: List[Dict[str, Any]] = []
+    top_bottlenecks = []
     for entry in sys_rows[:top_n_bottlenecks]:
         nid = str(entry.get("node_id") or "")
         meta = radar_by_id.get(nid, {})
@@ -571,11 +1022,14 @@ def _build_briefing_from_http(
             }
         )
 
-    # 2. 景氣高點低本益比陷阱 (嚴格區分 STANDALONE_EQUITY vs PARENT_EQUITY)
-    standalone_traps: List[Dict[str, Any]] = []
+    # 2. 景氣高點低本益比陷阱 (嚴格區分 STANDALONE_EQUITY vs PARENT_EQUITY) + Phase 6 拐點統計
+    standalone_traps = []
     parent_traps_count = 0
     standalone_with_52w: List[Dict[str, Any]] = []
-    cycle_scatter_points: List[Dict[str, Any]] = []
+    cycle_scatter_points = _build_cycle_scatter_points_from_radar(radar_rows)
+    peak_rollover_alerts: List[Dict[str, Any]] = []
+    trough_destocking_candidates: List[Dict[str, Any]] = []
+    cycle_phase_counts: Dict[str, int] = {phase: 0 for phase in CYCLE_PHASE_PRIORITY}
     export_controlled_count = 0
     entity_list_count = 0
 
@@ -588,6 +1042,9 @@ def _build_briefing_from_http(
 
         scope = str(r.get("valuation_scope") or "").upper()
         is_trap = bool(r.get("cyclical_peak_trap"))
+        c_phase = str(r.get("cycle_phase") or "INSUFFICIENT_QUARTERLY_DATA")
+        cycle_phase_counts[c_phase] = cycle_phase_counts.get(c_phase, 0) + 1
+
         eff_om = _safe_float(r.get("effective_operating_margin_pct"))
         ttc_om = _safe_float(r.get("through_the_cycle_om_pct"))
         pos_52w = _safe_float(r.get("price_52w_position_pct"))
@@ -610,56 +1067,47 @@ def _build_briefing_from_http(
                             r.get("spillover_value_added_loss_bil")
                         ),
                         "geopolitical_status": geo or "CLEAN",
+                        "cycle_phase": c_phase,
+                        "om_qoq_bps": _safe_float(r.get("om_qoq_bps")),
+                        "gm_qoq_bps": _safe_float(r.get("gm_qoq_bps")),
+                        "dio_qoq_delta_days": _safe_float(r.get("dio_qoq_delta_days")),
+                        "inventory_rev_divergence_pp": _safe_float(
+                            r.get("inventory_rev_divergence_pp")
+                        ),
+                        "cycle_signal_note": r.get("cycle_signal_note"),
                     }
                 )
             else:
                 parent_traps_count += 1
 
-        if scope == "STANDALONE_EQUITY" and pos_52w is not None:
-            standalone_with_52w.append(
-                {
-                    "node_id": r.get("node_id"),
-                    "name_zh": r.get("name_zh"),
-                    "ticker": r.get("ticker") or "-",
-                    "price_52w_position_pct": pos_52w,
-                    "forward_pe": _safe_float(r.get("forward_pe")),
-                    "cyclical_peak_trap": is_trap,
-                }
-            )
-            if eff_om is not None and ttc_om is not None:
-                cycle_scatter_points.append(
+        if scope == "STANDALONE_EQUITY":
+            if c_phase == "PEAK_ROLLOVER_ALERT":
+                peak_rollover_alerts.append(_normalize_cycle_alert_item(r))
+            elif c_phase == "TROUGH_DESTOCKING":
+                trough_destocking_candidates.append(_normalize_cycle_alert_item(r))
+
+            if pos_52w is not None:
+                standalone_with_52w.append(
                     {
                         "node_id": r.get("node_id"),
                         "name_zh": r.get("name_zh"),
                         "ticker": r.get("ticker") or "-",
-                        "subsector_name_zh": r.get("subsector_name_zh") or "-",
-                        "market_cap_usd_bil": mcap,
-                        "price_52w_position_pct": round(pos_52w, 2),
-                        "effective_operating_margin_pct": round(eff_om, 2),
-                        "through_the_cycle_om_pct": round(ttc_om, 2),
-                        "om_spread_pp": round(eff_om - ttc_om, 2),
-                        "trailing_pe": _safe_float(r.get("trailing_pe")),
+                        "price_52w_position_pct": pos_52w,
                         "forward_pe": _safe_float(r.get("forward_pe")),
                         "cyclical_peak_trap": is_trap,
-                        "geopolitical_status": geo or "CLEAN",
                     }
                 )
 
-    standalone_traps.sort(
-        key=lambda x: (
-            -(x["market_cap_usd_bil"] if x["market_cap_usd_bil"] is not None else -1.0),
-            str(x["node_id"]),
-        )
-    )
-    standalone_with_52w.sort(key=lambda x: (-x["price_52w_position_pct"], str(x["node_id"])))
-    cycle_scatter_points.sort(
-        key=lambda x: (
-            -(x["market_cap_usd_bil"] if x["market_cap_usd_bil"] is not None else -1.0),
-            str(x["node_id"]),
-        )
-    )
+    if isinstance(radar_summary.get("cycle_phase_counts"), dict):
+        cycle_phase_counts = _normalize_cycle_phase_counts(radar_summary.get("cycle_phase_counts"))
 
-    db_meta = health.get("database") or {}
+    standalone_traps.sort(key=_mcap_desc_sort_key)
+    peak_rollover_alerts.sort(key=_mcap_desc_sort_key)
+    peak_rollover_alerts = peak_rollover_alerts[:5]
+    trough_destocking_candidates.sort(key=_mcap_desc_sort_key)
+    trough_destocking_candidates = trough_destocking_candidates[:5]
+    standalone_with_52w.sort(key=lambda x: (-x["price_52w_position_pct"], str(x["node_id"])))
+
     as_of_date = radar_summary.get("as_of_date") or "N/A"
 
     return {
@@ -676,9 +1124,12 @@ def _build_briefing_from_http(
             "export_controlled_nodes_count": export_controlled_count,
             "entity_list_nodes_count": entity_list_count,
             "restrictions_count": len(rest_rows),
+            "cycle_phase_counts": cycle_phase_counts,
         },
         "top_bottlenecks": top_bottlenecks,
         "cyclical_peak_traps": standalone_traps,
+        "peak_rollover_alerts": peak_rollover_alerts,
+        "trough_destocking_candidates": trough_destocking_candidates,
         "cycle_scatter_points": cycle_scatter_points,
         "valuation_extremes": {
             "high_52w": standalone_with_52w[:3],
@@ -698,7 +1149,7 @@ def _build_briefing_from_sqlite_readonly(
 ) -> Optional[Dict[str, Any]]:
     """
     Atlas FastAPI 未啟動時之嚴格唯讀 SQLite (`mode=ro`) 降級快照：
-    只讀既有欄位（估值、cyclical_peak_trap、跨週期營益率、出口管制、單一獨家邊結構），
+    只讀既有欄位（估值、cyclical_peak_trap、跨週期營益率、Phase 6 季報景氣拐點、出口管制、單一獨家邊結構），
     絕不複製表、絕不重寫 Ghosh 模擬器。
     """
     conn = _open_atlas_sqlite_readonly(db_path)
@@ -713,10 +1164,19 @@ def _build_briefing_from_sqlite_readonly(
         ).fetchone()
         as_of_date = str(latest_row[0]) if (latest_row and latest_row[0]) else "N/A"
 
+        # 動態偵測 companies 資料表欄位，確保舊版 SQLite schema (無 cycle_phase 欄位) 亦可乾淨運作
+        existing_comp_cols = {
+            str(r[1]) for r in cur.execute("PRAGMA table_info(companies)").fetchall()
+        }
+        phase6_select_exprs = ", ".join(
+            f"c.{col}" if col in existing_comp_cols else f"NULL AS {col}"
+            for col in _PHASE6_OPTIONAL_COLUMNS
+        )
+
         comp_rows = [
             dict(r)
             for r in cur.execute(
-                """
+                f"""
                 SELECT
                     n.node_id, n.name_zh, n.layer_id,
                     s.name_zh AS subsector_name_zh,
@@ -724,7 +1184,8 @@ def _build_briefing_from_sqlite_readonly(
                     c.operating_margin_pct, c.segment_operating_margin_pct,
                     c.through_the_cycle_om_pct, c.trailing_pe, c.forward_pe,
                     c.price_52w_position_pct, c.valuation_scope,
-                    c.cyclical_peak_trap, c.geopolitical_status
+                    c.cyclical_peak_trap, c.geopolitical_status,
+                    {phase6_select_exprs}
                 FROM nodes n
                 JOIN companies c ON n.company_id = c.company_id
                 LEFT JOIN subsectors s ON n.subsector_id = s.subsector_id
@@ -787,6 +1248,9 @@ def _build_briefing_from_sqlite_readonly(
         parent_traps_count = 0
         standalone_with_52w: List[Dict[str, Any]] = []
         cycle_scatter_points: List[Dict[str, Any]] = []
+        peak_rollover_alerts: List[Dict[str, Any]] = []
+        trough_destocking_candidates: List[Dict[str, Any]] = []
+        cycle_phase_counts: Dict[str, int] = {phase: 0 for phase in CYCLE_PHASE_PRIORITY}
         pure_play_count = 0
         export_controlled_count = 0
         entity_list_count = 0
@@ -801,6 +1265,9 @@ def _build_briefing_from_sqlite_readonly(
             if scope == "STANDALONE_EQUITY":
                 pure_play_count += 1
             is_trap = bool(r.get("cyclical_peak_trap"))
+            c_phase = str(r.get("cycle_phase") or "INSUFFICIENT_QUARTERLY_DATA")
+            cycle_phase_counts[c_phase] = cycle_phase_counts.get(c_phase, 0) + 1
+
             eff_om = _effective_margin(
                 r.get("segment_operating_margin_pct"), r.get("operating_margin_pct")
             )
@@ -823,10 +1290,24 @@ def _build_briefing_from_sqlite_readonly(
                             "through_the_cycle_om_pct": ttc_om,
                             "spillover_value_added_loss_bil": None,
                             "geopolitical_status": geo or "CLEAN",
+                            "cycle_phase": c_phase,
+                            "om_qoq_bps": _safe_float(r.get("om_qoq_bps")),
+                            "gm_qoq_bps": _safe_float(r.get("gm_qoq_bps")),
+                            "dio_qoq_delta_days": _safe_float(r.get("dio_qoq_delta_days")),
+                            "inventory_rev_divergence_pp": _safe_float(
+                                r.get("inventory_rev_divergence_pp")
+                            ),
+                            "cycle_signal_note": r.get("cycle_signal_note"),
                         }
                     )
                 else:
                     parent_traps_count += 1
+
+            if scope == "STANDALONE_EQUITY":
+                if c_phase == "PEAK_ROLLOVER_ALERT":
+                    peak_rollover_alerts.append(_normalize_cycle_alert_item(r))
+                elif c_phase == "TROUGH_DESTOCKING":
+                    trough_destocking_candidates.append(_normalize_cycle_alert_item(r))
 
             if scope == "STANDALONE_EQUITY" and pos_52w is not None:
                 standalone_with_52w.append(
@@ -855,22 +1336,17 @@ def _build_briefing_from_sqlite_readonly(
                             "forward_pe": _safe_float(r.get("forward_pe")),
                             "cyclical_peak_trap": is_trap,
                             "geopolitical_status": geo or "CLEAN",
+                            "cycle_phase": c_phase,
                         }
                     )
 
-        standalone_traps.sort(
-            key=lambda x: (
-                -(x["market_cap_usd_bil"] if x["market_cap_usd_bil"] is not None else -1.0),
-                str(x["node_id"]),
-            )
-        )
+        standalone_traps.sort(key=_mcap_desc_sort_key)
+        peak_rollover_alerts.sort(key=_mcap_desc_sort_key)
+        peak_rollover_alerts = peak_rollover_alerts[:5]
+        trough_destocking_candidates.sort(key=_mcap_desc_sort_key)
+        trough_destocking_candidates = trough_destocking_candidates[:5]
         standalone_with_52w.sort(key=lambda x: (-x["price_52w_position_pct"], str(x["node_id"])))
-        cycle_scatter_points.sort(
-            key=lambda x: (
-                -(x["market_cap_usd_bil"] if x["market_cap_usd_bil"] is not None else -1.0),
-                str(x["node_id"]),
-            )
-        )
+        cycle_scatter_points.sort(key=_mcap_desc_sort_key)
 
         return {
             "available": True,
@@ -886,9 +1362,12 @@ def _build_briefing_from_sqlite_readonly(
                 "export_controlled_nodes_count": export_controlled_count,
                 "entity_list_nodes_count": entity_list_count,
                 "restrictions_count": len(rest_rows),
+                "cycle_phase_counts": cycle_phase_counts,
             },
             "top_bottlenecks": top_bottlenecks,
             "cyclical_peak_traps": standalone_traps,
+            "peak_rollover_alerts": peak_rollover_alerts,
+            "trough_destocking_candidates": trough_destocking_candidates,
             "cycle_scatter_points": cycle_scatter_points,
             "valuation_extremes": {
                 "high_52w": standalone_with_52w[:3],
@@ -938,6 +1417,8 @@ def fetch_supply_chain_briefing(
         "universe_stats": {},
         "top_bottlenecks": [],
         "cyclical_peak_traps": [],
+        "peak_rollover_alerts": [],
+        "trough_destocking_candidates": [],
         "cycle_scatter_points": [],
         "valuation_extremes": {"high_52w": [], "low_52w": []},
         "restrictions_summary": {"total_count": 0, "by_corridor": {}, "top_restricted_nodes": []},
@@ -1223,10 +1704,341 @@ def run_supply_chain_xray(
     }
 
 
+def resolve_tickers_via_atlas(
+    symbols: Union[str, Sequence[str]],
+    api_base_url: str = DEFAULT_ATLAS_API_URL,
+    db_path: str = DEFAULT_ATLAS_DB_PATH,
+    timeout: float = DEFAULT_HTTP_TIMEOUT_SEC,
+    allow_sqlite_fallback: bool = True,
+) -> Dict[str, Any]:
+    """
+    權威跨市場代號／ADR／台股 4 碼／總經期貨排除解析器（嚴格唯讀）：
+    1. 優先呼叫 Atlas HTTP `GET /api/v1/resolve-ticker?symbols=...` (timeout=2.5s)
+    2. 離線時回退至本機 `map_holdings_to_atlas_nodes` + SQLite `mode=ro` 目錄
+    3. 皆不可用時優雅回傳 available=False，絕不拋出例外
+    """
+    if isinstance(symbols, str):
+        tokens = [tok.strip() for tok in re.split(r"[\s,;]+", symbols.strip()) if tok.strip()]
+    else:
+        tokens = [str(tok).strip() for tok in (symbols or []) if str(tok).strip()]
+
+    if not tokens:
+        return {
+            "available": True,
+            "source_mode": "empty",
+            "items": [],
+            "mapped_by_symbol": {},
+            "summary": {
+                "total_requested": 0,
+                "mapped_count": 0,
+                "excluded_macro_count": 0,
+                "unmatched_count": 0,
+                "eligible_equity_count": 0,
+                "coverage_pct": 0.0,
+            },
+            "caveat": "未提供任何待解析股票代號。",
+        }
+
+    # 1. 優先呼叫 Atlas Live /api/v1/resolve-ticker (上限 250 筆、查詢字串 <= 2000 字元)
+    joined_syms = ",".join(tokens)
+    if len(tokens) <= 250 and len(joined_syms) <= 2000:
+        encoded_q = url_parse.quote(joined_syms, safe=",")
+        resp = _http_json_request(
+            api_base_url,
+            f"/api/v1/resolve-ticker?symbols={encoded_q}",
+            timeout=timeout,
+        )
+        if (
+            isinstance(resp, dict)
+            and resp.get("status") == "success"
+            and isinstance(resp.get("data"), dict)
+        ):
+            data = resp["data"]
+            items = list(data.get("items") or [])
+            summary = dict(data.get("summary") or {})
+            mapped_by_symbol: Dict[str, str] = {}
+            for it in items:
+                if it.get("resolution_status") == "MAPPED" and it.get("node_id"):
+                    key = str(it.get("normalized_symbol") or it.get("input_symbol") or "").upper()
+                    if key:
+                        mapped_by_symbol[key] = str(it["node_id"])
+            return {
+                "available": True,
+                "source_mode": "http_live",
+                "items": items,
+                "mapped_by_symbol": mapped_by_symbol,
+                "summary": summary,
+                "caveat": "使用 Atlas Live API /api/v1/resolve-ticker 權威單一真相代號解析。",
+            }
+
+    # 2. HTTP 離線降級：使用既有本地 map_holdings_to_atlas_nodes + SQLite mode=ro 目錄
+    if allow_sqlite_fallback:
+        catalog = _load_node_catalog_from_sqlite(db_path)
+        if catalog:
+            items = []
+            mapped_by_symbol = {}
+            mapped_count = 0
+            excluded_macro_count = 0
+            unmatched_count = 0
+
+            for raw_sym in tokens:
+                norm = raw_sym.upper()
+                sec_type = "FUT" if norm.startswith("/") else "STK"
+                local_res = map_holdings_to_atlas_nodes(
+                    [{"symbol": raw_sym, "weight": 1.0, "sec_type": sec_type}],
+                    catalog,
+                )
+                if local_res["mapped_holdings"]:
+                    mh = local_res["mapped_holdings"][0]
+                    nid = str(mh["node_id"])
+                    meta = catalog.get(nid, {})
+                    mapped_count += 1
+                    mapped_by_symbol[norm] = nid
+                    note = "; ".join(local_res["mapping_notes"]) or f"Local SQLite catalog match ({nid})"
+                    items.append(
+                        {
+                            "input_symbol": raw_sym,
+                            "normalized_symbol": norm,
+                            "resolution_status": "MAPPED",
+                            "node_id": nid,
+                            "name_zh": mh.get("name_zh"),
+                            "name_en": meta.get("name_en"),
+                            "canonical_ticker": meta.get("ticker"),
+                            "layer_id": meta.get("layer_id"),
+                            "headquarters_country": meta.get("headquarters_country"),
+                            "entity_scope": meta.get("entity_scope") or "CONSOLIDATED",
+                            "valuation_scope": meta.get("valuation_scope") or "PRIVATE_NO_QUOTE",
+                            "cyclical_peak_trap": bool(meta.get("cyclical_peak_trap")),
+                            "mapping_note": note,
+                        }
+                    )
+                elif local_res["excluded_non_supply_chain"]:
+                    excluded_macro_count += 1
+                    items.append(
+                        {
+                            "input_symbol": raw_sym,
+                            "normalized_symbol": norm,
+                            "resolution_status": "EXCLUDED_MACRO",
+                            "node_id": None,
+                            "name_zh": None,
+                            "name_en": None,
+                            "canonical_ticker": None,
+                            "layer_id": None,
+                            "headquarters_country": None,
+                            "entity_scope": None,
+                            "valuation_scope": None,
+                            "cyclical_peak_trap": None,
+                            "mapping_note": local_res["excluded_non_supply_chain"][0]["reason"],
+                        }
+                    )
+                else:
+                    unmatched_count += 1
+                    um_reason = (
+                        local_res["unmatched_equities"][0]["reason"]
+                        if local_res["unmatched_equities"]
+                        else f"未收錄於 Atlas {len(catalog)} 家實體供應鏈節點"
+                    )
+                    items.append(
+                        {
+                            "input_symbol": raw_sym,
+                            "normalized_symbol": norm,
+                            "resolution_status": "UNMATCHED",
+                            "node_id": None,
+                            "name_zh": None,
+                            "name_en": None,
+                            "canonical_ticker": None,
+                            "layer_id": None,
+                            "headquarters_country": None,
+                            "entity_scope": None,
+                            "valuation_scope": None,
+                            "cyclical_peak_trap": None,
+                            "mapping_note": um_reason,
+                        }
+                    )
+
+            total_req = len(tokens)
+            eligible_cnt = total_req - excluded_macro_count
+            cov_pct = round((mapped_count / eligible_cnt) * 100.0, 2) if eligible_cnt > 0 else 0.0
+            return {
+                "available": True,
+                "source_mode": "sqlite_readonly_fallback",
+                "items": items,
+                "mapped_by_symbol": mapped_by_symbol,
+                "summary": {
+                    "total_requested": total_req,
+                    "mapped_count": mapped_count,
+                    "excluded_macro_count": excluded_macro_count,
+                    "unmatched_count": unmatched_count,
+                    "eligible_equity_count": eligible_cnt,
+                    "coverage_pct": cov_pct,
+                },
+                "caveat": (
+                    f"Atlas FastAPI ({api_base_url}) 離線，改以本機 SQLite `mode=ro` 與 ADR 別名表完成唯讀解析。"
+                ),
+            }
+
+    return {
+        "available": False,
+        "source_mode": "offline",
+        "items": [],
+        "mapped_by_symbol": {},
+        "summary": {
+            "total_requested": len(tokens),
+            "mapped_count": 0,
+            "excluded_macro_count": 0,
+            "unmatched_count": len(tokens),
+            "eligible_equity_count": len(tokens),
+            "coverage_pct": 0.0,
+        },
+        "caveat": "Atlas API 離線且無法讀取本機唯讀資料庫，無法解析股票代號。",
+    }
+
+
+def run_price_shock_readonly(
+    scenario: Union[str, Dict[str, Any]] = "jpy_carry_unwind_15pct",
+    api_base_url: str = DEFAULT_ATLAS_API_URL,
+    timeout: float = DEFAULT_HTTP_TIMEOUT_SEC,
+    top_n: int = 12,
+) -> Dict[str, Any]:
+    """
+    嚴格唯讀宏觀價格／關稅／匯率成本傳導與 Implied P/E 重估對照（呼叫 POST /api/v1/simulate/price-shock）：
+    - 支援內建情境鍵值：`"jpy_carry_unwind_15pct"`、`"us_tariff_tw_semi_25pct"`，或自訂 payload dict
+    - 逾時 2.5s 自動降級，絕不拋出例外、絕不阻斷 Streamlit 或影響交易系統
+    """
+    scenario_key: str
+    scenario_title: str
+    req_payload: Dict[str, Any]
+
+    if isinstance(scenario, str):
+        preset = BUILTIN_PRICE_SHOCK_SCENARIOS.get(scenario)
+        if preset is None:
+            return {
+                "available": False,
+                "source_mode": "offline",
+                "scenario_key": scenario,
+                "scenario_title": scenario,
+                "parameters": {},
+                "summary": {},
+                "top_affected": [],
+                "caveat": f"未支援之內建宏觀壓力情境鍵值: {scenario}",
+            }
+        scenario_key = scenario
+        scenario_title = str(preset["title_zh"])
+        req_payload = dict(preset["payload"])
+    elif isinstance(scenario, dict):
+        scenario_key = str(scenario.get("scenario_label") or scenario.get("shock_mode") or "custom")
+        scenario_title = str(scenario.get("scenario_label") or "自訂宏觀價格／關稅／匯率壓力情境")
+        req_payload = dict(scenario)
+        if req_payload.get("log_to_db") is None:
+            req_payload["log_to_db"] = False
+    else:
+        return {
+            "available": False,
+            "source_mode": "offline",
+            "scenario_key": "invalid",
+            "scenario_title": "無效情境參數",
+            "parameters": {},
+            "summary": {},
+            "top_affected": [],
+            "caveat": "scenario 參數必須為內建情境字串鍵值或請求字典。",
+        }
+
+    if req_payload.get("log_to_db") is None:
+        req_payload["log_to_db"] = False
+
+    resp = _http_json_request(
+        api_base_url,
+        "/api/v1/simulate/price-shock",
+        method="POST",
+        payload=req_payload,
+        timeout=timeout,
+    )
+    if (
+        isinstance(resp, dict)
+        and resp.get("status") == "success"
+        and isinstance(resp.get("data"), dict)
+    ):
+        data = resp["data"]
+        summary = dict(data.get("summary") or {})
+        raw_nodes = data.get("affected_nodes") or []
+        top_affected: List[Dict[str, Any]] = []
+        for node in raw_nodes:
+            if not isinstance(node, dict):
+                continue
+            escope = str(node.get("entity_scope") or "CONSOLIDATED").upper()
+            if escope == "INTERNAL_DIVISION":
+                continue
+            pt_val = (
+                node.get("pass_through_rate_pct")
+                if node.get("pass_through_rate_pct") is not None
+                else node.get("pass_through_rate")
+            )
+            pt_float = _safe_float(pt_val)
+            rerating = node.get("valuation_rerating")
+            top_affected.append(
+                {
+                    "node_id": node.get("node_id"),
+                    "name_zh": node.get("name_zh") or node.get("node_id"),
+                    "ticker": node.get("ticker") or "-",
+                    "layer_id": node.get("layer_id"),
+                    "headquarters_country": node.get("headquarters_country"),
+                    "entity_scope": escope,
+                    "gm_delta_bps": _safe_float(node.get("gm_delta_bps")),
+                    "om_delta_bps": _safe_float(node.get("om_delta_bps")),
+                    "ebit_impact_bil": _safe_float(node.get("ebit_impact_bil")),
+                    "pass_through_rate": pt_float,
+                    "pass_through_rate_pct": pt_float,
+                    "deep_loss_ratio_dilution": bool(node.get("deep_loss_ratio_dilution")),
+                    "valuation_rerating": dict(rerating) if isinstance(rerating, dict) else {},
+                }
+            )
+            if len(top_affected) >= max(int(top_n), 1):
+                break
+
+        return {
+            "available": True,
+            "source_mode": "http_live",
+            "scenario_key": scenario_key,
+            "scenario_title": scenario_title,
+            "parameters": data.get("parameters") or req_payload,
+            "summary": summary,
+            "top_affected": top_affected,
+            "caveat": (
+                summary.get("methodology_note")
+                or "嚴格唯讀參考：Atlas Leontief 成本傳導與衝擊後隱含 P/E 重評模擬（一階靜態產量口徑）。"
+            ),
+        }
+
+    return {
+        "available": False,
+        "source_mode": "offline",
+        "scenario_key": scenario_key,
+        "scenario_title": scenario_title,
+        "parameters": req_payload,
+        "summary": {},
+        "top_affected": [],
+        "caveat": (
+            f"Atlas FastAPI ({api_base_url}) 目前離線或逾時 ({timeout:.1f}s)，"
+            "暫無法取得即時 Leontief 價格／關稅／匯率壓力對照（可執行 Tech_Supply_Chain_Atlas\\run_atlas_server.bat 啟動）。"
+        ),
+    }
+
+
 def _fmt_num(val: Optional[float], suffix: str = "", decimals: int = 1) -> str:
     if val is None:
         return "N/A"
     return f"{val:.{decimals}f}{suffix}"
+
+
+def _format_cycle_deltas(item: Dict[str, Any]) -> str:
+    parts: List[str] = []
+    om_qoq = _safe_float(item.get("om_qoq_bps"))
+    dio_qoq = _safe_float(item.get("dio_qoq_delta_days"))
+    if om_qoq is not None:
+        parts.append(f"ΔOM {om_qoq:+.0f}bps")
+    if dio_qoq is not None:
+        parts.append(f"ΔDIO {dio_qoq:+.1f}d")
+    return ", ".join(parts)
 
 
 def format_briefing_markdown(
@@ -1276,7 +2088,7 @@ def format_briefing_markdown(
                     f"(總對外供應 `{bn.get('total_out_edges', 0)}` 條，直接下游 `{bn.get('direct_downstream_count', 0)}` 家)"
                 )
 
-    # 景氣高點低本益比陷阱
+    # 景氣高點低本益比陷阱（整合 Phase 6 季報景氣階段標籤，區分高檔擴張仍緊 vs 見頂反轉警戒）
     traps = briefing.get("cyclical_peak_traps") or []
     parent_traps_n = int(stats.get("cyclical_trap_parent_count") or 0)
     lines.append(
@@ -1287,13 +2099,45 @@ def format_briefing_markdown(
     )
     if traps:
         for t in traps[:10]:
+            phase_code = str(t.get("cycle_phase") or "").strip()
+            phase_seg = ""
+            if phase_code:
+                phase_zh = CYCLE_PHASE_ZH.get(phase_code, phase_code)
+                delta_str = _format_cycle_deltas(t)
+                delta_part = f" ({delta_str})" if delta_str else ""
+                phase_seg = f" | 季報拐點 `{phase_zh}` (`{phase_code}`){delta_part}"
             lines.append(
                 f"  - **{t['name_zh']} (`{t['ticker']}`)**：TTM P/E `{_fmt_num(t.get('trailing_pe'), 'x')}` / "
                 f"Fwd P/E `{_fmt_num(t.get('forward_pe'), 'x')}` | 52W 位階 `{_fmt_num(t.get('price_52w_position_pct'), '%')}` | "
                 f"當期營益率 `{_fmt_num(t.get('effective_operating_margin_pct'), '%')}` vs 跨週期均值 `{_fmt_num(t.get('through_the_cycle_om_pct'), '%')}`"
+                f"{phase_seg}"
             )
     else:
         lines.append("  - 目前無純業務標的觸發景氣高點低本益比陷阱。")
+
+    # Phase 6 季報基本面拐點摘要（見頂反轉警戒 Top 5 + 低谷去庫存築底 Top 5）
+    rollover_alerts = briefing.get("peak_rollover_alerts") or []
+    trough_candidates = briefing.get("trough_destocking_candidates") or []
+    if rollover_alerts or trough_candidates:
+        lines.append("- **季報基本面拐點摘要（純業務獨立上市主體 `STANDALONE_EQUITY`）**：")
+        if rollover_alerts:
+            ro_items: List[str] = []
+            for item in rollover_alerts[:5]:
+                delta_str = _format_cycle_deltas(item)
+                detail = f" [{delta_str}]" if delta_str else ""
+                ro_items.append(f"{item['name_zh']}({item.get('ticker', '-')}{detail})")
+            lines.append(
+                f"  - **見頂反轉警戒 Top 5 (`PEAK_ROLLOVER_ALERT`)**：{'、'.join(ro_items)}"
+            )
+        if trough_candidates:
+            tr_items: List[str] = []
+            for item in trough_candidates[:5]:
+                delta_str = _format_cycle_deltas(item)
+                detail = f" [{delta_str}]" if delta_str else ""
+                tr_items.append(f"{item['name_zh']}({item.get('ticker', '-')}{detail})")
+            lines.append(
+                f"  - **低谷去庫存築底 Top 5 (`TROUGH_DESTOCKING`)**：{'、'.join(tr_items)}"
+            )
 
     # 52W 位階兩端（純業務）
     extremes = briefing.get("valuation_extremes") or {}
@@ -1315,7 +2159,7 @@ def format_briefing_markdown(
     # 出口管制
     rest = briefing.get("restrictions_summary") or {}
     corridors = rest.get("by_corridor") or {}
-    if corridors:
+    if isinstance(corridors, dict) and corridors:
         corr_str = "、".join(f"{k} `{v}` 條" for k, v in list(corridors.items())[:4])
         entity_list_n = int(stats.get("entity_list_nodes_count") or 0)
         lines.append(
@@ -1413,6 +2257,9 @@ def format_briefing_for_llm_prompt(
         "1. 凡提及具體企業之瓶頸外溢損失 (VAaR)、單一獨家供應邊數、P/E、52W 位階、營益率與跨週期均值、"
         "出口管制條數或組合覆蓋率，必須嚴格引用上方實證快照數字，禁止憑空捏造或補寫未列出的財務數字。\n"
         "2. 對於標註為 `CYCLICAL_PEAK_TRAP` 的標的，必須明確指出「當期營益率遠高於跨週期均值所造成的低 P/E 景氣高點假象」，不可誤判為低估買點。\n"
-        "3. 若快照註明為「離線唯讀快照」或某組合覆蓋率為 0%，必須在報告中如實揭露，嚴禁偽造多階 Ghosh 數據。"
+        "3. 若快照註明為「離線唯讀快照」或某組合覆蓋率為 0%，必須在報告中如實揭露，嚴禁偽造多階 Ghosh 數據。\n"
+        "4. 嚴禁混淆動態季報景氣階段：`LATE_CYCLE_EXPANSION`（高檔擴張(仍緊)：獲利維持高檔且季報尚未轉弱）與 "
+        "`PEAK_ROLLOVER_ALERT`（見頂反轉警戒：季報已出現毛利率／營益率下滑或庫存堆積裂縫）屬截然不同的基本面訊號，"
+        "評論 `CYCLICAL_PEAK_TRAP` 時必須嚴格區分其 `cycle_phase`、`ΔOM` 與 `ΔDIO` 實證。"
     )
     return f"{md}\n{guardrail}"

@@ -32,11 +32,98 @@ import yfinance as yf
 import plotly.express as px
 import plotly.graph_objects as go
 import plotly.figure_factory as ff
+import math
 import os
 
 from modules.ai_engine import generate_content_with_fallback
+from modules.atlas_client import (
+    DEFAULT_ATLAS_API_URL,
+    run_price_shock_readonly,
+)
 from modules.news_fetcher import fetch_yahoo_finance_news
 from views.tab_macro import fetch_macro_matrix
+
+
+@st.cache_data(ttl=300, show_spinner=False)
+def _load_atlas_price_shock_readonly(scenario_key: str):
+    """嚴格唯讀快取呼叫本機 Atlas Leontief 價格／關稅／匯率成本傳導引擎（逾時 2.5s 自動降級）。"""
+    return run_price_shock_readonly(scenario_key)
+
+
+_PE_SCOPE_LABELS_ZH = {
+    "STANDALONE_PURE_PLAY": "純業務獨立股權",
+    "PARENT_CONSOLIDATED_DILUTED": "母公司合併稀釋",
+    "PRIVATE_NO_QUOTE": "非上市/無報價",
+    "INTERNAL_DIVISION": "內部部門隔離",
+}
+
+
+def _safe_finite_float(val):
+    """安全轉換為有限浮點數；None、布林、NaN、Inf 或非數值均回傳 None。"""
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        f = float(val)
+    except (TypeError, ValueError):
+        return None
+    return f if math.isfinite(f) else None
+
+
+def _format_convergence_label(is_convergent) -> str:
+    """嚴格區分收斂 / 發散 / N/A，絕不將缺失值預設為收斂。"""
+    if is_convergent is True:
+        return "🟢 收斂 (< 1.0)"
+    if is_convergent is False:
+        return "🔴 發散 (≥ 1.0)"
+    return "N/A"
+
+
+def _format_om_delta_cell(om_delta_bps, deep_loss_ratio_dilution: bool = False) -> str:
+    """格式化營益 Δbps 欄位，並在深度虧損分母稀釋時附加 (虧損分母稀釋) 標註。"""
+    om_val = _safe_finite_float(om_delta_bps)
+    base = f"{om_val:+.1f}" if om_val is not None else "N/A"
+    if deep_loss_ratio_dilution:
+        return f"{base} (虧損分母稀釋)"
+    return base
+
+
+def _format_implied_pe_cell(rerating: dict):
+    """將 Atlas valuation_rerating 物件格式化為 (基期 → 衝擊後隱含 P/E 文字, 估值口徑中文)。"""
+    if not isinstance(rerating, dict) or not rerating:
+        return "N/A", "-"
+    status = str(rerating.get("pe_status") or "").upper()
+    scope_code = str(rerating.get("pe_rerating_scope") or "").upper()
+    scope_zh = _PE_SCOPE_LABELS_ZH.get(scope_code, scope_code or "-")
+
+    if status == "VALID":
+        base_pe = rerating.get("base_pe")
+        implied_pe = rerating.get("implied_post_shock_pe")
+        delta_x = rerating.get("pe_delta_x")
+        if base_pe is not None and implied_pe is not None and delta_x is not None:
+            if isinstance(base_pe, bool) or isinstance(implied_pe, bool) or isinstance(delta_x, bool):
+                return "N/A", scope_zh
+            try:
+                b_val = float(base_pe)
+                i_val = float(implied_pe)
+                d_val = float(delta_x)
+            except (TypeError, ValueError):
+                return "N/A", scope_zh
+            if math.isfinite(b_val) and math.isfinite(i_val) and math.isfinite(d_val):
+                return f"{b_val:.1f}x → {i_val:.1f}x ({d_val:+.1f}x)", scope_zh
+        return "N/A", scope_zh
+    if status == "TURNED_NEGATIVE_NM":
+        return "轉虧 N/M", scope_zh
+    if status == "NEAR_ZERO_EARNINGS_NM":
+        return "近零盈餘 N/M", scope_zh
+    if status == "NEGATIVE_BASE_EARNINGS":
+        return "基期虧損 N/M", scope_zh
+    if status == "NO_VALID_PE":
+        return "無有效 P/E", scope_zh
+    if status == "PRIVATE_NO_QUOTE":
+        return "非上市無報價", scope_zh
+    if status == "INTERNAL_DIVISION_ISOLATED":
+        return "內部部門隔離", scope_zh
+    return status or "N/A", scope_zh
 
 
 # ==========================================
@@ -678,6 +765,102 @@ def render(
                 f"• 原因：信用利差飆升，金融體系流動性急凍。\n"
                 f"• 防禦：依據薩姆規則早於雷曼破產前即觸發硬防禦，將 70% 資金鎖入短期國庫券。"
             )
+
+    st.markdown("---")
+
+    # ==========================================
+    # 7B. 💴 Atlas 實體供應鏈宏觀壓力對照（嚴格唯讀參考）
+    # ==========================================
+    st.markdown("#### 💴 Atlas 實體供應鏈宏觀壓力對照（日圓拆倉 / 關稅毛利與 Implied P/E 重估）")
+    st.caption(
+        "嚴格唯讀參考（呼叫本機 Atlas Leontief 價格傳導引擎，逾時 2.5s 離線降級，絕不影響自動交易、IBKR 下單或既有風控熔斷）"
+    )
+
+    try:
+        atlas_shock_choices = {
+            "💥 日圓急升 15%（USD/JPY 套息拆倉，30% 避險）": "jpy_carry_unwind_15pct",
+            "🛃 美國對台半導體 25% 關稅": "us_tariff_tw_semi_25pct",
+        }
+        selected_shock_label = st.radio(
+            "選擇實體供應鏈宏觀壓力情境（唯讀即時對照）：",
+            list(atlas_shock_choices.keys()),
+            horizontal=True,
+            key="radio_tab_risk_atlas_price_shock",
+        )
+        selected_shock_key = atlas_shock_choices[selected_shock_label]
+        atlas_price_shock = _load_atlas_price_shock_readonly(selected_shock_key)
+
+        if isinstance(atlas_price_shock, dict) and atlas_price_shock.get("available"):
+            ps_sum = atlas_price_shock.get("summary") or {}
+            m_ps1, m_ps2, m_ps3, m_ps4 = st.columns(4)
+            m_ps1.metric(
+                "受衝擊下游企業",
+                f"{int(ps_sum.get('downstream_affected_count') or 0)} 家",
+                f"最大傳導深度 {int(ps_sum.get('max_propagation_depth') or 0)} 階",
+                delta_color="off",
+            )
+            total_ebit_imp = _safe_finite_float(ps_sum.get("total_downstream_ebit_impact_bil"))
+            m_ps2.metric(
+                "下游總 EBIT 衝擊",
+                f"${total_ebit_imp:+,.2f}B" if total_ebit_imp is not None else "N/A",
+                "年度損益表口徑 (TTM)",
+                delta_color="off",
+            )
+            max_gm_bps = _safe_finite_float(ps_sum.get("max_margin_compression_bps"))
+            worst_hit_zh = str(ps_sum.get("worst_hit_node_name_zh") or "-")
+            m_ps3.metric(
+                "最大毛利壓縮 (bps)",
+                f"{max_gm_bps:+.1f} bps" if max_gm_bps is not None else "N/A",
+                f"最重衝擊: {worst_hit_zh}",
+                delta_color="off",
+            )
+            rho_ub = _safe_finite_float(ps_sum.get("spectral_radius_upper_bound"))
+            conv_note = _format_convergence_label(ps_sum.get("is_convergent"))
+            m_ps4.metric(
+                "譜半徑上界 ρ_ub",
+                f"{rho_ub:.4f}" if rho_ub is not None else "N/A",
+                conv_note,
+                delta_color="off",
+            )
+
+            top_affected_rows = (atlas_price_shock.get("top_affected") or [])[:10]
+            if top_affected_rows:
+                table_rows = []
+                for item in top_affected_rows:
+                    if not isinstance(item, dict):
+                        continue
+                    pe_text, scope_text = _format_implied_pe_cell(item.get("valuation_rerating") or {})
+                    gm_v = _safe_finite_float(item.get("gm_delta_bps"))
+                    om_text = _format_om_delta_cell(
+                        item.get("om_delta_bps"),
+                        bool(item.get("deep_loss_ratio_dilution")),
+                    )
+                    ebit_v = _safe_finite_float(item.get("ebit_impact_bil"))
+                    table_rows.append(
+                        {
+                            "企業": item.get("name_zh") or item.get("node_id"),
+                            "代碼": item.get("ticker") or "-",
+                            "層級": f"L{item.get('layer_id')}" if item.get("layer_id") is not None else "-",
+                            "毛利 Δbps": round(gm_v, 1) if gm_v is not None else None,
+                            "營益 Δbps": om_text,
+                            "EBIT 衝擊 ($B)": round(ebit_v, 3) if ebit_v is not None else None,
+                            "基期 → 衝擊後隱含 P/E": pe_text,
+                            "估值口徑": scope_text,
+                        }
+                    )
+                if table_rows:
+                    st.dataframe(pd.DataFrame(table_rows), use_container_width=True, hide_index=True)
+
+            if atlas_price_shock.get("caveat"):
+                st.caption(str(atlas_price_shock.get("caveat")))
+        else:
+            st.info(
+                f"💡 Atlas FastAPI (`{DEFAULT_ATLAS_API_URL}`) 目前離線，略過實體供應鏈價格／關稅與隱含 P/E 重估對照（可雙擊 `Tech_Supply_Chain_Atlas\\run_atlas_server.bat` 啟動後重新整理）。"
+            )
+    except Exception as atlas_ps_err:
+        st.info(
+            f"💡 Atlas 實體供應鏈宏觀壓力對照暫時不可用（唯讀容錯隔離，不影響下方 AI CRO 風控審計）：{atlas_ps_err}"
+        )
 
     st.markdown("---")
 

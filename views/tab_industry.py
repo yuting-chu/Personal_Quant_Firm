@@ -13,6 +13,7 @@ Personal Quant Firm | 產業研究與跨資產傳導中心 (Tab 2: Industry & Se
 """
 
 import streamlit as st
+import streamlit.components.v1 as components
 import pandas as pd
 import numpy as np
 import yfinance as yf
@@ -25,6 +26,7 @@ from modules.ai_engine import generate_content_with_fallback
 from modules.database import save_macro_report
 from modules.time_utils import get_taipei_datestr
 from modules.atlas_client import (
+    DEFAULT_ATLAS_API_URL,
     fetch_supply_chain_briefing,
     format_briefing_markdown,
     format_briefing_for_llm_prompt,
@@ -35,6 +37,21 @@ from views.tab_macro import fetch_macro_matrix
 @st.cache_data(ttl=300, show_spinner=False)
 def _load_industry_atlas_briefing():
     return fetch_supply_chain_briefing()
+
+
+def _has_quarterly_cycle_data(cycle_counts: dict) -> bool:
+    """檢查 Phase 6 季報週期計數是否具備實際季報資料（排除 INSUFFICIENT_QUARTERLY_DATA）。"""
+    if not isinstance(cycle_counts, dict):
+        return False
+    total = 0
+    for k, v in cycle_counts.items():
+        if k == "INSUFFICIENT_QUARTERLY_DATA":
+            continue
+        try:
+            total += int(v or 0)
+        except (TypeError, ValueError):
+            continue
+    return total > 0
 
 
 def build_atlas_cycle_scatter_fig(briefing: dict):
@@ -642,6 +659,41 @@ def render(api_key: str):
             f"無需觸發 AI 即可直接檢視最新實證圖表與研報摘要｜來源：`{atlas_briefing.get('source_label')}`｜"
             f"財報基準時間：`{atlas_briefing.get('as_of_date', 'N/A')}`"
         )
+        universe_stats = atlas_briefing.get("universe_stats") or {}
+        cycle_counts = universe_stats.get("cycle_phase_counts") or {}
+        if _has_quarterly_cycle_data(cycle_counts):
+            total_nodes = int(universe_stats.get("total_nodes") or 0)
+            pure_play_count = int(universe_stats.get("pure_play_count") or 0)
+            c_ph1, c_ph2, c_ph3, c_ph4 = st.columns(4)
+            c_ph1.metric(
+                "🔴 見頂反轉警戒",
+                f"{int(cycle_counts.get('PEAK_ROLLOVER_ALERT', 0))} 家",
+                "毛利下滑 / 庫存裂縫",
+                delta_color="off",
+            )
+            c_ph2.metric(
+                "🟠 高檔擴張(仍緊)",
+                f"{int(cycle_counts.get('LATE_CYCLE_EXPANSION', 0))} 家",
+                "高檔動能尚未轉弱",
+                delta_color="off",
+            )
+            c_ph3.metric(
+                "🟡 庫存堆積觀察",
+                f"{int(cycle_counts.get('INVENTORY_BUILD_WATCH', 0))} 家",
+                "DIO / 庫存增速偏高",
+                delta_color="off",
+            )
+            c_ph4.metric(
+                "🔵 低谷去庫存築底",
+                f"{int(cycle_counts.get('TROUGH_DESTOCKING', 0))} 家",
+                "去化庫存與利潤修復",
+                delta_color="off",
+            )
+            st.caption(
+                f"全圖譜 {total_nodes} 節點口徑（含母公司/部門）；"
+                f"下方散點圖與拐點清單聚焦純業務 {pure_play_count} 家 (`STANDALONE_EQUITY`)"
+            )
+
         col_sc_left, col_sc_right = st.columns([1.45, 1.0])
         with col_sc_left:
             scatter_fig = build_atlas_cycle_scatter_fig(atlas_briefing)
@@ -659,6 +711,23 @@ def render(api_key: str):
                     section_heading="##### 📋 全球半導體與 AI 供應鏈瓶頸、景氣陷阱與出口管制簡報",
                 )
             )
+
+        with st.expander("🗺️ 開啟 Atlas 互動供應鏈全景圖譜 (單埠 ?embed=1)", expanded=False):
+            if atlas_briefing.get("source_mode") == "http_live":
+                st.caption(
+                    f"嚴格唯讀互動嵌入（`{DEFAULT_ATLAS_API_URL}/?embed=1`）｜"
+                    f"[於新分頁開啟完整 Atlas 單埠戰情室]({DEFAULT_ATLAS_API_URL})"
+                )
+                components.iframe(
+                    f"{DEFAULT_ATLAS_API_URL}/?embed=1",
+                    height=640,
+                    scrolling=True,
+                )
+            else:
+                st.info(
+                    "💡 Atlas 單埠伺服器 (`:8000`) 目前離線，請雙擊 "
+                    "`Tech_Supply_Chain_Atlas\\run_atlas_server.bat` 啟動即可啟用互動供應鏈全景圖譜與即時 Ghosh 引擎。"
+                )
     else:
         st.info(atlas_briefing.get("caveat", "Atlas 目前離線，暫不顯示供應鏈實證簡報。"))
 

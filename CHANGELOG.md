@@ -4,6 +4,22 @@
 
 ---
 
+## [1.25.1] - 2026-12-23
+
+### 🔗 對接 Atlas Phase 5/6 季報景氣拐點、單埠唯讀嵌入與宏觀價格衝擊對照
+
+#### 新增與強化 (Added & Enhanced)
+- **🔌 升級唯讀供應鏈研究轉接器 (`modules/atlas_client.py`)**：
+  - 支援 Phase 5/6 1-shot `/api/v1/briefing` 快速端點與 `/api/v1/health` `status='healthy'` 判定，補齊 `http.client.HTTPException` 離線容錯與離線總經資產排除清單。
+  - 新增季報景氣拐點分類（`cycle_phase_counts`）、`resolve_tickers_via_atlas()`（含台股裸碼如 `2383/2368/3037/6488` 與美股 `ANET/GEV`）及唯讀宏觀價格衝擊 `run_price_shock_readonly()`（預設 `log_to_db=False`）。
+- **📊 產業與風控唯讀視圖增強 (`views/tab_industry.py` & `views/tab_risk.py`)**：
+  - `tab_industry.py` 新增 4 張 Phase 6 季報景氣拐點指標卡（具無資料門檻保護）與預設收合之 Atlas 單埠互動全景折疊區（`?embed=1`）。
+  - `tab_risk.py` 新增唯讀區塊 `7B`「Atlas 實體供應鏈宏觀壓力對照（日圓拆倉 / 關稅毛利與 Implied P/E 重估）」，零交易核心與風控熔斷異動。
+- **🧪 擴充單元測試 (`tests/test_atlas_client.py`)**：
+  - 擴充至 19 項 Atlas 唯讀回歸測試，全專案 **61 項單元測試 100% 通過**。
+
+---
+
 ## [1.25.0] - 2026-12-18
 
 ### 🎯 階段一標的收斂（9 → 4 檔正交主力）、消除歐盤假突破與週末跳空防護
