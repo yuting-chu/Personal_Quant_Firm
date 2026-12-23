@@ -812,6 +812,70 @@ class TestWeeklyAuditP0P1P2Fixes(unittest.TestCase):
         self.assertTrue(is_matching_stop_for_position(stop_on_mclf7, mclf7, "SELL"))
         self.assertFalse(is_matching_stop_for_position(stop_on_mclg7, mclg7, "BUY"))
 
+    def test_dispatcher_dynamic_improvements_no_stale_boilerplate(self):
+        """驗證 v1.25.2 日報與週報改進建議改為數據驅動，徹底移除過時靜態罐頭文案"""
+        from scripts.daily_report_dispatcher import (
+            get_improvements_for_date,
+            get_weekly_improvements,
+        )
+
+        obsolete_phrases = [
+            "次週將全面引入 14 期 ADX",
+            "由本週的 0.70 提升至 1.20",
+            "USD/JPY 限價掛單排隊逾 20 分鐘",
+            "單一標的單日上限 5 趟",
+        ]
+
+        # 1. 日報：高勝率卻虧損 + 單日主拖累標的
+        daily_imps = get_improvements_for_date(
+            "2026-12-23",
+            {"win_rate": 55.0, "total_net_pnl": -220.0, "round_trips_count": 6, "total_commission": 25.0},
+            round_trips=[
+                {"symbol": "/M2K", "pnl_net": -250.0},
+                {"symbol": "/MCL", "pnl_net": 30.0},
+            ],
+        )
+        daily_joined = "\n".join(daily_imps)
+        for bad in obsolete_phrases:
+            self.assertNotIn(bad, daily_joined)
+        self.assertIn("盈虧比失衡", daily_joined)
+        self.assertIn("/M2K", daily_joined)
+
+        # 2. 週報：低 PF + 尾端單筆虧損 > $250 + 品種歸因（persist_doc=False 不污染檔案）
+        weekly_imps = get_weekly_improvements(
+            {
+                "start_date": "2026-12-14",
+                "end_date": "2026-12-20",
+                "round_trips_count": 42,
+                "wins": 17,
+                "losses": 25,
+                "win_rate": 40.5,
+                "total_net_pnl": -540.0,
+                "profit_factor": 0.78,
+                "worst_loss": {"symbol": "/M2K", "pnl_net": -310.0, "date": "2026-12-18"},
+            },
+            by_symbol={
+                "/M2K": {"count": 12, "win_rate": 25.0, "net_pnl": -480.0},
+                "TLT": {"count": 4, "win_rate": 75.0, "net_pnl": 180.0},
+            },
+            persist_doc=False,
+        )
+        weekly_joined = "\n".join(weekly_imps)
+        for bad in obsolete_phrases:
+            self.assertNotIn(bad, weekly_joined)
+        self.assertIn("0.78", weekly_joined)
+        self.assertIn("尾端風險審計", weekly_joined)
+        self.assertIn("/M2K", weekly_joined)
+        self.assertIn("TLT", weekly_joined)
+
+        # 3. 零交易週：優雅回傳無平倉摘要
+        zero_imps = get_weekly_improvements(
+            {"round_trips_count": 0, "win_rate": 0.0, "total_net_pnl": 0.0, "profit_factor": 0.0},
+            persist_doc=False,
+        )
+        self.assertEqual(len(zero_imps), 1)
+        self.assertIn("當週無平倉往返", zero_imps[0])
+
 
 if __name__ == "__main__":
     unittest.main()

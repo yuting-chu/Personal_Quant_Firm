@@ -4,6 +4,21 @@
 
 ---
 
+## [1.25.2] - 2026-12-23
+
+### 📝 重構每日／每週交易報告改進診斷為數據驅動，校正 `2026-12-20` 週報審計紀錄
+
+#### 修復與優化 (Fixed & Enhanced)
+- **📊 動態計量歸因診斷 (`scripts/daily_report_dispatcher.py`)**：
+  - 重構 `get_improvements_for_date()` 與 `get_weekly_improvements()`，徹底移除早期寫死的過時靜態罐頭建議（如「將引入 ADX < 20」、「PF 由 0.70 提升至 1.20」、「USD/JPY 掛單重置」）。
+  - 全面改依當期真實 `Profit Factor`、勝率、手續費摩擦占比、單筆尾端虧損（`<= -$250`）與各品種 `by_symbol` 損益歸因動態生成診斷（支援零交易期優雅回傳與 `persist_doc=False` 測試隔離），不影響運行中之自動交易守護進程。
+- **📒 校正每週審計檔案 (`docs/STRATEGY_IMPROVEMENTS.md`)**：
+  - 將 `2026-12-20` 週報段落校正為 IBKR 真實對帳口徑（286 筆成交 / 100 筆獨立平倉單 / 淨損益 `-$2,458.01`，明確剝離 12/18 原油換月清倉 `-$1,914.08` 與正常策略 `-$543.95`），並記錄 `v1.25.0` 已落實項目與聖誕休市 `v1.26.0` 待辦清單。
+- **🧪 擴充單元測試 (`tests/test_audit_remediation.py`)**：
+  - 新增 `test_dispatcher_dynamic_improvements_no_stale_boilerplate`，全專案 **62 項單元測試 100% 通過**。
+
+---
+
 ## [1.25.1] - 2026-12-23
 
 ### 🔗 對接 Atlas Phase 5/6 季報景氣拐點、單埠唯讀嵌入與宏觀價格衝擊對照

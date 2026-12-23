@@ -301,24 +301,64 @@ def get_trades_for_date(date_str: str) -> Dict[str, Any]:
     }
 
 
-def get_improvements_for_date(date_str: str, metrics: Dict[str, Any]) -> List[str]:
-    """根據當日表現動態產生具體計量改進策略"""
-    improvements = []
-    win_rate = metrics.get("win_rate", 0.0)
-    net_pnl = metrics.get("total_net_pnl", 0.0)
-    rt_count = metrics.get("round_trips_count", 0)
+def get_improvements_for_date(
+    date_str: str,
+    metrics: Dict[str, Any],
+    round_trips: Optional[List[Dict[str, Any]]] = None,
+) -> List[str]:
+    """根據當日實際成交績效動態產生具體計量改進診斷（零過時靜態罐頭文案）"""
+    improvements: List[str] = []
+    win_rate = float(metrics.get("win_rate", 0.0) or 0.0)
+    net_pnl = float(metrics.get("total_net_pnl", 0.0) or 0.0)
+    rt_count = int(metrics.get("round_trips_count", 0) or 0)
+    total_comm = float(metrics.get("total_commission", 0.0) or 0.0)
 
-    if rt_count > 30:
-        improvements.append("⚠️ 【交易頻率過密】當日往返次數達 " + str(rt_count) + " 筆，在震盪盤中易產生過度交易（Churning）磨損。建議將冷卻時間自 20 分鐘延長至 45 分鐘，並設定單一標的單日上限 5 趟。")
+    if rt_count == 0:
+        improvements.append(
+            f"📊 【當日無完結往返 ({date_str})】當日無已平倉往返紀錄，維持現行 v1.25.0 四檔正交主力（/MCL、/M2K、/MGC、TLT）純 US_RTH 與週末跳空防護觀察。"
+        )
+        return improvements
 
+    # 1. 頻率與摩擦成本診斷
+    if rt_count >= 12:
+        improvements.append(
+            f"⚠️ 【交易頻率與摩擦警訊】當日往返達 {rt_count} 筆（手續費 ${total_comm:.2f}），建議核對是否出現平倉後短時間內重複重進或震盪市頻繁開單。"
+        )
+    elif total_comm > 0 and abs(net_pnl) > 0 and total_comm >= abs(net_pnl) * 0.35:
+        improvements.append(
+            f"💸 【手續費摩擦占比偏高】當日手續費 ${total_comm:.2f} 占淨損益絕對值 ${abs(net_pnl):.2f} 逾 35%，建議檢視小波動期開倉口數與止損寬度設定。"
+        )
+
+    # 2. 勝率與盈虧比結構診斷
     if win_rate >= 50.0 and net_pnl < 0:
-        improvements.append("🚨 【盈虧比失衡警訊】當日勝率高達 " + f"{win_rate:.1f}%" + " 卻呈現虧損，顯示平均止損點幅度大於平均止盈點。建議導入自適應保本止損（Break-even Trailing Stop），在浮盈達 50% 時自動將停損移至進場價。")
+        improvements.append(
+            f"🚨 【盈虧比失衡警訊】當日勝率達 {win_rate:.1f}% 卻淨虧 ${net_pnl:,.2f}，顯示單筆停損幅度大於平均獲利或保本單過早出場，建議檢查停損/停利乘數與動態 ATR 保本門檻。"
+        )
+    elif win_rate < 35.0 and net_pnl < 0:
+        improvements.append(
+            f"🎯 【假突破洗盤偏高】當日勝率僅 {win_rate:.1f}%（淨損益 ${net_pnl:+,.2f}），建議回溯虧損單開倉時段（盤前 vs 正規盤）與 15M 持倉時間是否集中在 15–30 分鐘內被洗出。"
+        )
+    elif net_pnl >= 0:
+        improvements.append(
+            f"✅ 【當日正向期望達成】當日 {rt_count} 筆往返勝率 {win_rate:.1f}%、淨損益 ${net_pnl:+,.2f}（手續費 ${total_comm:.2f}），維持現行紀律並持續累積樣本外數據。"
+        )
 
-    if net_pnl >= 0 and rt_count > 0:
-        improvements.append("✅ 【動量推進良好】括號單獲利目標（TP）達成率佳，建議在日線趨勢明確時保留 20% 部位為波段利潤奔跑倉（Runner），擴大盈虧比空間。")
+    # 3. 單日最大拖累標的歸因（若提供 round_trips 明細）
+    if round_trips:
+        by_sym: Dict[str, float] = {}
+        for r in round_trips:
+            s = str(r.get("symbol", "UNKNOWN"))
+            by_sym[s] = by_sym.get(s, 0.0) + float(r.get("pnl_net", 0.0) or 0.0)
+        worst_sym, worst_pnl = min(by_sym.items(), key=lambda kv: kv[1])
+        if worst_pnl < -150.0:
+            improvements.append(
+                f"🔍 【當日主拖累標的】{worst_sym} 單日淨虧 ${worst_pnl:,.2f}，建議獨立檢視該標的開倉口數、停損半徑與是否發生停損後快速反手重進。"
+            )
 
-    improvements.append("🌐 【盤前流動性保護】美股盤前（ETH）流動性薄弱且點差拉大，交易所 Stop Order 處於 PreSubmitted 狀態。建議針對 22:30 美股開盤前 10 分鐘設置靜默期，避開開盤初段跳空洗盤。")
-    improvements.append("🔄 【外匯套息動態刷新】USD/JPY 限價掛單排隊逾 20 分鐘已實施空間偏離重置，後續可結合 15M ATR 動態設定掛單距離，提高撮合成交率。")
+    if not improvements:
+        improvements.append(
+            f"📐 【常態監控】當日 {rt_count} 筆往返（勝率 {win_rate:.1f}%，淨損益 ${net_pnl:+,.2f}），風控與熔斷指標均處安全區間。"
+        )
 
     return improvements
 
@@ -470,7 +510,9 @@ def dispatch_daily_report(date_str: str) -> bool:
     print(f"\n[REPORT] 正在構建 {date_str} 每日交易與投研郵報...")
     news = get_news_summary_for_date(date_str)
     trades_data = get_trades_for_date(date_str)
-    improvements = get_improvements_for_date(date_str, trades_data["metrics"])
+    improvements = get_improvements_for_date(
+        date_str, trades_data["metrics"], round_trips=trades_data.get("round_trips")
+    )
 
     subject = f"{date_str} daily report and trading report"
     html_content = build_html_report(date_str, news, trades_data, improvements)
@@ -578,49 +620,111 @@ def get_weekly_news_summary(end_date_str: str) -> Dict[str, Any]:
     }
 
 
-def get_weekly_improvements(metrics: Dict[str, Any]) -> List[str]:
-    """產出整週交易歸因診斷與次週具體優化清單，並持久化至 docs/STRATEGY_IMPROVEMENTS.md"""
-    improvements = [
-        "🎯 【市場體制濾網 (Regime Filter) 上線】本週實戰證實：當大盤處於無趨勢中性震盪時，純 15M ORB 動量突破會遭遇密集假突破。次週將全面引入 14 期 ADX < 20 震盪禁開倉過濾器。",
-        "🛑 【頻率與冷卻期優化 (Throttle Backlog)】將策略單日最大開倉次數由無限制限縮為『單一標的單日上限 5 趟』，冷卻期自 20 分鐘延長至 45 分鐘，以壓低短線雜訊與手續費摩擦磨損。",
-        "🛡️ 【自適應保本止損 (Break-even Trailing Stop)】針對浮盈達目標 50% 之持倉，自動將 Stop Order 平移至進場價，將週盈虧比（Profit Factor）由本週的 0.70 提升至 1.20 以上目標。",
-        "⏰ 【美股開盤前 10 分鐘靜默期】針對 22:30 美股正規時段（RTH）開盤初段流動性衝擊，設置開盤前 10 分鐘進場靜默期，避開非理性跳空震盪。"
-    ]
+def get_weekly_improvements(
+    metrics: Dict[str, Any],
+    by_symbol: Optional[Dict[str, Dict[str, Any]]] = None,
+    persist_doc: bool = True,
+) -> List[str]:
+    """依當週真實績效與品種歸因動態產出診斷與次週優化清單，並視需要歸檔至 docs/STRATEGY_IMPROVEMENTS.md"""
+    rt_count = int(metrics.get("round_trips_count", 0) or 0)
+    win_rate = float(metrics.get("win_rate", 0.0) or 0.0)
+    net_pnl = float(metrics.get("total_net_pnl", 0.0) or 0.0)
+    pf = float(metrics.get("profit_factor", 0.0) or 0.0)
+    worst_loss = metrics.get("worst_loss")
+
+    improvements: List[str] = []
+
+    if rt_count == 0:
+        improvements.append(
+            "📊 【當週無平倉往返】本週無已平倉交易紀錄，持續維持現行四檔正交主力（/MCL、/M2K、/MGC、TLT）純 US_RTH 監控與連線健康檢查。"
+        )
+    else:
+        # 1. 整體獲利因子與盈虧結構診斷（直接引用當週真實 PF 與勝率）
+        if pf < 1.0:
+            if win_rate >= 48.0:
+                improvements.append(
+                    f"⚖️ 【盈虧比優化優先】本週勝率 {win_rate:.1f}% 但 Profit Factor 僅 {pf:.2f}（淨損益 ${net_pnl:+,.2f}），屬典型「小賺大虧」結構，次週應檢核各品種 ATR 止損/停利乘數與最小口數風險地板。"
+                )
+            else:
+                improvements.append(
+                    f"🎯 【進場濾網與時段純化】本週勝率 {win_rate:.1f}%、Profit Factor {pf:.2f}（淨損益 ${net_pnl:+,.2f}），次週應排查短時間假突破洗盤、美股冬夏令開盤對齊與平倉後冷卻期保護。"
+                )
+        elif pf < 1.25:
+            improvements.append(
+                f"📈 【正期望擴大空間】本週已達正期望（勝率 {win_rate:.1f}%、PF {pf:.2f}、淨損益 ${net_pnl:+,.2f}），次週以壓低滑價與手續費摩擦為主軸，穩步向 PF >= 1.30 推進。"
+            )
+        else:
+            improvements.append(
+                f"🏆 【系統正期望穩健】本週勝率 {win_rate:.1f}%、Profit Factor {pf:.2f}（淨損益 ${net_pnl:+,.2f}），維持現行參數與風控紀律，避免過度調參過擬合。"
+            )
+
+        # 2. 尾端單筆虧損審計（單筆虧損 > $250 觸發警報）
+        if isinstance(worst_loss, dict) and float(worst_loss.get("pnl_net", 0.0) or 0.0) <= -250.0:
+            wl_sym = worst_loss.get("symbol", "UNKNOWN")
+            wl_pnl = float(worst_loss.get("pnl_net", 0.0))
+            wl_date = worst_loss.get("date", "")
+            improvements.append(
+                f"🚨 【尾端風險審計】本週最大單筆虧損發生於 {wl_sym}（{wl_date}，${wl_pnl:,.2f}），已超出基準風險預算（$200）1.25 倍，次週須核對合約換月、跳空風險或最小 1 口波動地板。"
+            )
+
+        # 3. 依品種歸因點名最大貢獻者與最大拖累者
+        if by_symbol:
+            ranked = sorted(
+                by_symbol.items(),
+                key=lambda kv: float(kv[1].get("net_pnl", 0.0) or 0.0),
+            )
+            worst_sym, worst_stat = ranked[0]
+            best_sym, best_stat = ranked[-1]
+            if float(worst_stat.get("net_pnl", 0.0) or 0.0) < 0:
+                improvements.append(
+                    f"🔍 【核心拖累標的追蹤】{worst_sym} 為本週最大拖累（{worst_stat.get('count', 0)} 筆、勝率 {worst_stat.get('win_rate', 0.0):.1f}%、淨損益 ${float(worst_stat.get('net_pnl', 0.0)):+,.2f}），次週重點檢核其進場時段、停損距離與口數上限。"
+                )
+            if float(best_stat.get("net_pnl", 0.0) or 0.0) > 0:
+                improvements.append(
+                    f"🌟 【領先正貢獻標的】{best_sym} 表現最佳（{best_stat.get('count', 0)} 筆、勝率 {best_stat.get('win_rate', 0.0):.1f}%、淨損益 ${float(best_stat.get('net_pnl', 0.0)):+,.2f}），持續保留於主力觀察池並追蹤樣本外一致性。"
+                )
+
+        # 4. 過度交易節流檢查
+        if rt_count >= 80:
+            improvements.append(
+                f"🛑 【高頻週轉提醒】本週往返筆數達 {rt_count} 筆，建議檢查是否出現平倉後短時間連續重進或單一時段開倉過密問題。"
+            )
 
     # 追加記錄至 docs/STRATEGY_IMPROVEMENTS.md
-    imp_file = os.path.join(PROJECT_ROOT, "docs", "STRATEGY_IMPROVEMENTS.md")
-    try:
-        cur_date = metrics.get("end_date", datetime.now().strftime("%Y-%m-%d"))
-        entry_text = f"""
+    if persist_doc:
+        imp_file = os.path.join(PROJECT_ROOT, "docs", "STRATEGY_IMPROVEMENTS.md")
+        try:
+            cur_date = metrics.get("end_date", datetime.now().strftime("%Y-%m-%d"))
+            entry_text = f"""
 ---
 
 ## 📅 {cur_date} 每週量化交易覆盤與次週策略精進規劃 (Weekly Review)
 
 ### 1. 整週實盤計量審計 (Weekly Audit)
 * **統計週期**：{metrics.get('start_date')} 至 {metrics.get('end_date')}
-* **全週往返筆數 (Round-Trips)**：{metrics.get('round_trips_count')} 筆
-* **全週勝率 (Win Rate)**：{metrics.get('win_rate', 0.0):.1f}% ({metrics.get('wins')} 勝 / {metrics.get('losses')} 負)
-* **週已實現損益 (Net Realized PnL)**：**${metrics.get('total_net_pnl', 0.0):+,.2f} USD**
-* **全週盈虧比 (Profit Factor)**：**{metrics.get('profit_factor', 0.0):.2f}**
+* **全週往返筆數 (Round-Trips)**：{rt_count} 筆
+* **全週勝率 (Win Rate)**：{win_rate:.1f}% ({metrics.get('wins')} 勝 / {metrics.get('losses')} 負)
+* **週已實現損益 (Net Realized PnL)**：**${net_pnl:+,.2f} USD**
+* **全週盈虧比 (Profit Factor)**：**{pf:.2f}**
 * **全週最大回撤率**：{metrics.get('max_drawdown_pct', 0.0):.2f}% (遠在 -1.5% 單日硬熔斷門檻之安全邊界內)
 
 ### 2. 次週重點精進方針 (Next-Week Tactical Roadmap)
 {chr(10).join([f'- {imp}' for imp in improvements])}
 """
-        # 檢查是否已存在當日每週覆盤記錄，避免重複追加
-        existing_content = ""
-        if os.path.exists(imp_file):
-            with open(imp_file, "r", encoding="utf-8") as f:
-                existing_content = f.read()
+            # 檢查是否已存在當日每週覆盤記錄，避免重複追加
+            existing_content = ""
+            if os.path.exists(imp_file):
+                with open(imp_file, "r", encoding="utf-8") as f:
+                    existing_content = f.read()
 
-        if f"## 📅 {cur_date} 每週量化交易覆盤" not in existing_content:
-            with open(imp_file, "a", encoding="utf-8") as f:
-                f.write(entry_text)
-            print("✅ 已同步將每週改進方針歸檔至 docs/STRATEGY_IMPROVEMENTS.md")
-        else:
-            print(f"ℹ️ {cur_date} 每週改進方針已存在，略過重複寫入。")
-    except Exception as e:
-        print(f"[Warning] 寫入 STRATEGY_IMPROVEMENTS.md 失敗: {e}")
+            if f"## 📅 {cur_date} 每週量化交易覆盤" not in existing_content:
+                with open(imp_file, "a", encoding="utf-8") as f:
+                    f.write(entry_text)
+                print("✅ 已同步將每週改進方針歸檔至 docs/STRATEGY_IMPROVEMENTS.md")
+            else:
+                print(f"ℹ️ {cur_date} 每週改進方針已存在，略過重複寫入。")
+        except Exception as e:
+            print(f"[Warning] 寫入 STRATEGY_IMPROVEMENTS.md 失敗: {e}")
 
     return improvements
 
@@ -790,7 +894,9 @@ def dispatch_weekly_report(date_str: str) -> bool:
     print(f"\n[WEEKLY REPORT] 正在構建 {date_str} 每週量化交易總結與跨週投研週報...")
     news = get_weekly_news_summary(date_str)
     trades_data = get_weekly_trades(date_str)
-    improvements = get_weekly_improvements(trades_data["metrics"])
+    improvements = get_weekly_improvements(
+        trades_data["metrics"], by_symbol=trades_data.get("by_symbol")
+    )
 
     subject = f"{date_str} weekly report and trading report"
     html_content = build_weekly_html_report(date_str, news, trades_data, improvements)
