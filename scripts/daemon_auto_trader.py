@@ -28,7 +28,11 @@ from logging.handlers import RotatingFileHandler
 import math
 from datetime import datetime, timedelta
 from typing import Dict, Any, List, Optional
+from zoneinfo import ZoneInfo
 from dotenv import load_dotenv
+
+TZ_TAIPEI = ZoneInfo("Asia/Taipei")
+TZ_NEW_YORK = ZoneInfo("America/New_York")
 
 # 確保路徑正確定向至專案根目錄
 CURRENT_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -177,7 +181,7 @@ ASSET_CONFIG = {
     "/MGC": {
         "yf": "GC=F", "dec": 2, "sec": "FUT", "qty": 1, "is_index": False,
         "enabled_for_new_entries": True,
-        "k1": 0.6, "k2": 1.8, "k3": 2.8, "min_sl": 4.0, "default_price": 3870.0,
+        "k1": 0.6, "k2": 2.0, "k3": 3.0, "min_sl": 4.0, "default_price": 3870.0,
         "name": "微型黃金", "tick": 0.10, "multiplier": 10.0,
         "q_min": 1, "q_max": 3, "lot_step": 1,
         "allowed_sessions": ["US_RTH"],
@@ -195,7 +199,7 @@ ASSET_CONFIG = {
     "/MCL": {
         "yf": "CL=F", "dec": 2, "sec": "FUT", "qty": 1, "is_index": False,
         "enabled_for_new_entries": True,
-        "k1": 0.6, "k2": 2.0, "k3": 3.0, "min_sl": 0.40, "default_price": 88.0,
+        "k1": 0.6, "k2": 2.2, "k3": 3.3, "min_sl": 0.40, "default_price": 88.0,
         "name": "微型原油", "tick": 0.01, "multiplier": 100.0,
         "q_min": 1, "q_max": 4, "lot_step": 1,
         "allowed_sessions": ["US_RTH"],
@@ -213,7 +217,7 @@ ASSET_CONFIG = {
     "/M2K": {
         "yf": "RTY=F", "dec": 2, "sec": "FUT", "qty": 1, "is_index": True,
         "enabled_for_new_entries": True,
-        "k1": 0.6, "k2": 1.8, "k3": 2.8, "min_sl": 4.0, "default_price": 2790.0,
+        "k1": 0.6, "k2": 2.4, "k3": 3.6, "min_sl": 6.0, "default_price": 2790.0,
         "name": "微型羅素", "tick": 0.10, "multiplier": 5.0,
         "q_min": 1, "q_max": 5, "lot_step": 1,
         "allowed_sessions": ["US_RTH"],
@@ -233,6 +237,8 @@ ASSET_CONFIG = {
 # 全域狀態
 running = True
 last_order_times = {}            # {symbol: timestamp}
+last_close_times = {}            # {symbol: datetime} 獨立記錄部位歸零/平倉時戳，防報復性秒重進 (不受陳舊單撤單重置影響)
+prev_tracked_positions = {}      # {symbol: float} 上一次輪詢快照之各標的淨部位，用於偵測 !=0 -> 0 平倉轉移
 order_submission_times = {}      # {orderId: timestamp}
 stale_cancel_attempts = {}       # {orderId: int} 記錄每筆陳舊單撤單重試次數，防 Error 10147 無限迴圈
 MAX_STALE_CANCEL_ATTEMPTS = 2    # 單一委託最大撤單嘗試次數，超過即停止重試
@@ -302,13 +308,56 @@ def compute_orphan_protective_stop(
     return round_price_to_tick(raw_stop, tick, dec)
 
 
+def _to_new_york_time(dt: Optional[datetime] = None) -> datetime:
+    """
+    將台北本地時間 (naive 預設視為 Asia/Taipei) 或時區感知時間統一轉換為 America/New_York，
+    自動適應美東冬令 (EST, UTC-5) 與夏令日光節約 (EDT, UTC-4) 切換，徹底消除寫死台北小時的偏移問題。
+    """
+    if dt is None:
+        base = datetime.now(TZ_TAIPEI)
+    elif dt.tzinfo is None:
+        base = dt.replace(tzinfo=TZ_TAIPEI)
+    else:
+        base = dt
+    return base.astimezone(TZ_NEW_YORK)
+
+
+def is_us_equity_cash_rth(dt: Optional[datetime] = None) -> bool:
+    """
+    判斷是否處於美股現貨正規交易時段 (America/New_York 週一至週五 09:30 ~ 16:00)：
+    - 冬令 (EST): 台北時間 22:30 ~ 05:00
+    - 夏令 (EDT): 台北時間 21:30 ~ 04:00
+    用於過濾美股指數期貨 (/M2K 等) 與美股 ETF (TLT) 之新開倉，避免冬令 21:30~22:30 低流動性盤前假訊號。
+    """
+    ny = _to_new_york_time(dt)
+    if ny.weekday() > 4:
+        return False
+    ny_min = ny.hour * 60 + ny.minute
+    return (9 * 60 + 30) <= ny_min < (16 * 60)
+
+
+def is_eia_inventory_window(dt: Optional[datetime] = None) -> bool:
+    """
+    每週三 EIA 美國原油庫存數據發布防護窗 (America/New_York 週三 10:15 ~ 11:15)：
+    - 涵蓋 10:30 AM ET 數據公布前 15 分鐘至公布後 45 分鐘。
+    - 冬令自動對應台北時間週三 23:15 ~ 週四 00:15；夏令自動對應台北時間週三 22:15 ~ 23:15。
+    僅阻斷 /MCL 新開倉以規避數據瞬間雙向掃損（既有持倉停損與沖銷不受影響）。
+    """
+    ny = _to_new_york_time(dt)
+    if ny.weekday() != 2:
+        return False
+    ny_min = ny.hour * 60 + ny.minute
+    return (10 * 60 + 15) <= ny_min < (11 * 60 + 15)
+
+
 def is_equity_close_cutoff(dt: Optional[datetime] = None) -> bool:
     """
-    美股現股/ETF (如 TLT) 收盤前 60 分鐘禁開新倉保護窗 (台北時間 04:00 ~ 05:00)，
-    防止像 12/01 04:53 收盤前 6 分鐘才成交 800 股 TLT 而直接暴露於無停損隔夜跳空風險。
+    美股現股/ETF (如 TLT) 收盤前 60 分鐘禁開新倉保護窗 (America/New_York 週一至週五 15:00 ~ 16:00)：
+    - 冬令自動對應台北時間 04:00 ~ 05:00；夏令自動對應台北時間 03:00 ~ 04:00。
+    防止收盤前最後 1 小時才開現股倉而直接暴露於無停損隔夜跳空風險。
     """
-    now_dt = dt or datetime.now()
-    return now_dt.hour == 4
+    ny = _to_new_york_time(dt)
+    return ny.weekday() <= 4 and ny.hour == 15
 
 
 def is_symbol_enabled_for_new_entries(symbol: str, cfg: Optional[Dict[str, Any]] = None) -> bool:
@@ -323,11 +372,120 @@ def is_symbol_enabled_for_new_entries(symbol: str, cfg: Optional[Dict[str, Any]]
 
 def is_weekend_entry_cutoff(dt: Optional[datetime] = None) -> bool:
     """
-    週末跳空風險防護窗 (台北時間週六 03:00 ~ 05:00，對應美東週五盤後收盤前最後 2 小時)：
-    禁止所有標的於週末休市前夕開啟新倉，杜絕像 12/12 週六 04:00 開立 /M2K 空單抱過週末跳空受損。
+    週末跳空風險防護窗 (America/New_York 週五 14:00 起至台北週六 05:00 WEEKEND_CLOSED 接管止)：
+    - 冬令 (EST): 美東週五 14:00 ~ 16:00 (台北週六 03:00 ~ 05:00)
+    - 夏令 (EDT): 美東週五 14:00 ~ 17:00 (台北週六 02:00 ~ 05:00，涵蓋 CME 週五收盤前最後 3 小時)
+    禁止所有標的於週末休市前夕開啟新倉，杜絕週末跳空受損。
     """
-    now_dt = dt or datetime.now()
-    return now_dt.weekday() == 5 and (3 <= now_dt.hour < 5)
+    ny = _to_new_york_time(dt)
+    end_ny_hour = 17 if (ny.dst() and ny.dst().total_seconds() > 0) else 16
+    return ny.weekday() == 4 and (14 <= ny.hour < end_ny_hour)
+
+
+def _canonical_asset_key(raw_sym: str) -> Optional[str]:
+    """將資料庫或 IBKR 回傳之商品代碼對映回 ASSET_CONFIG 標準鍵值"""
+    clean = str(raw_sym or "").replace("/", "").strip().upper()
+    if not clean:
+        return None
+    if clean in ("MJY", "M6J", "6J"):
+        return "/M6J"
+    if f"/{clean}" in ASSET_CONFIG:
+        return f"/{clean}"
+    if clean in ASSET_CONFIG:
+        return clean
+    return None
+
+
+def update_post_close_cooldowns(
+    prev_positions: Dict[str, float],
+    curr_positions: Dict[str, float],
+    last_close_map: Dict[str, datetime],
+    now: datetime
+) -> List[str]:
+    """
+    平倉後冷卻鎖偵測器 (v1.26.0 P0)：
+    比對上一輪詢與本輪詢的標的淨部位，若任何標的由非零倉位轉為歸零 (abs(prev) > 0 -> abs(curr) == 0)，
+    立即寫入獨立的 last_close_map[sym] = now，強制鎖定 45 分鐘不重開新倉，根治停損/停利後 10~51 秒報復性反覆重進。
+    """
+    newly_closed: List[str] = []
+    for sym, prev_qty in prev_positions.items():
+        prev_f = float(prev_qty or 0.0)
+        curr_f = float(curr_positions.get(sym, 0.0) or 0.0)
+        if abs(prev_f) > 1e-9 and abs(curr_f) <= 1e-9:
+            last_close_map[sym] = now
+            newly_closed.append(sym)
+    return newly_closed
+
+
+def is_in_entry_cooldown(
+    sym: str,
+    now: datetime,
+    last_order_map: Dict[str, datetime],
+    last_close_map: Dict[str, datetime],
+    cooldown_sec: int = COOLDOWN_SECONDS
+) -> tuple[bool, str, float]:
+    """
+    雙重冷卻守衛：同時檢核「平倉後冷卻鎖 (post_close)」與「開倉下單冷卻 (post_order)」。
+    即使陳舊未成交單撤單重置了 last_order_map[sym] = datetime.min，獨立的 last_close_map 仍維持強制鎖定。
+    Returns:
+        (in_cooldown, reason, remaining_seconds)
+    """
+    elapsed_close = (now - last_close_map.get(sym, datetime.min)).total_seconds()
+    if 0 <= elapsed_close <= cooldown_sec:
+        return True, "post_close", max(0.0, float(cooldown_sec) - elapsed_close)
+
+    elapsed_order = (now - last_order_map.get(sym, datetime.min)).total_seconds()
+    if 0 <= elapsed_order <= cooldown_sec:
+        return True, "post_order", max(0.0, float(cooldown_sec) - elapsed_order)
+
+    return False, "", 0.0
+
+
+def seed_recent_close_times_from_db(
+    now: Optional[datetime] = None,
+    cooldown_sec: int = COOLDOWN_SECONDS,
+    db_path: Optional[str] = None
+) -> Dict[str, datetime]:
+    """
+    啟動時自 SQLite trade_logs 唯讀回補最近 cooldown_sec 內的平倉成交 (ABS(pnl) > 0)，
+    防止進程重啟後遺失平倉冷卻鎖而立刻報復性開倉。
+    """
+    ref_now = now or datetime.now()
+    target_db = db_path or os.path.join(PROJECT_ROOT, "modules", "quant_firm.db")
+    seeded: Dict[str, datetime] = {}
+    if not os.path.exists(target_db):
+        return seeded
+    try:
+        import sqlite3
+        conn = sqlite3.connect(target_db)
+        cur = conn.cursor()
+        cur.execute(
+            """
+            SELECT symbol, timestamp
+            FROM trade_logs
+            WHERE pnl IS NOT NULL AND ABS(pnl) > 1e-9
+            ORDER BY id DESC
+            LIMIT 50
+            """
+        )
+        rows = cur.fetchall()
+        conn.close()
+        for raw_sym, raw_ts in rows:
+            canon = _canonical_asset_key(raw_sym)
+            if not canon or not raw_ts:
+                continue
+            try:
+                ts_dt = datetime.strptime(str(raw_ts)[:19], "%Y-%m-%d %H:%M:%S")
+            except ValueError:
+                continue
+            elapsed = (ref_now - ts_dt).total_seconds()
+            if 0 <= elapsed < cooldown_sec:
+                prev_ts = seeded.get(canon, datetime.min)
+                if ts_dt > prev_ts:
+                    seeded[canon] = ts_dt
+    except Exception as e:
+        logger.warning(f"啟動回補近期平倉冷卻紀錄失敗: {e}")
+    return seeded
 
 
 def is_contract_expiring_today_or_past(contract: Any, ref_dt: Optional[datetime] = None) -> bool:
@@ -722,12 +880,14 @@ def compute_volatility_sized_quantity(sym: str, cfg: dict, atr_val: float, risk_
     """
     k2 = cfg.get("k2", 1.8)
     multiplier = cfg.get("multiplier", 1.0)
+    min_sl = float(cfg.get("min_sl", 0.0) or 0.0)
+    eff_sl_dist = max(k2 * atr_val, min_sl) if min_sl > 0 else (k2 * atr_val)
     
     # 日圓外匯 USDJPY 匯率點值換算 (以 160.0 日圓基準估算)
     if sym == "USDJPY":
-        unit_risk = (k2 * atr_val) / 160.0
+        unit_risk = eff_sl_dist / 160.0
     else:
-        unit_risk = k2 * atr_val * multiplier
+        unit_risk = eff_sl_dist * multiplier
         
     if unit_risk <= 0:
         return int(cfg.get("qty", 1))
@@ -748,12 +908,12 @@ def compute_volatility_sized_quantity(sym: str, cfg: dict, atr_val: float, risk_
 
 def is_session_open_quiet_period(dt: Optional[datetime] = None) -> bool:
     """
-    美股正規交易時段開盤前 10 分鐘靜默期濾網 (Taipei Time 22:30 ~ 22:40)
+    美股正規交易時段開盤前 10 分鐘靜默期濾網 (America/New_York 週一至週五 09:30 ~ 09:40)：
+    - 冬令自動對應台北時間 22:30 ~ 22:40；夏令自動對應台北時間 21:30 ~ 21:40。
     避開開盤初期瞬間流動性失衡、點差擴大與非理性假突破造成的滑價打損。
     """
-    if dt is None:
-        dt = datetime.now()
-    return dt.hour == 22 and 30 <= dt.minute < 40
+    ny = _to_new_york_time(dt)
+    return ny.weekday() <= 4 and ny.hour == 9 and 30 <= ny.minute < 40
 
 
 def get_mnq_15m_adx() -> float:
@@ -857,6 +1017,11 @@ def run_daemon(interval_sec: int = 20, run_once: bool = False, port: int = 7497)
     current_sentiment = {}
     cached_regimes = {}
     risk_multiplier = 1.0
+    prev_positions_initialized = False
+    prev_tracked_positions.clear()
+    for _c_sym, _c_ts in seed_recent_close_times_from_db(datetime.now(), COOLDOWN_SECONDS).items():
+        if _c_ts > last_close_times.get(_c_sym, datetime.min):
+            last_close_times[_c_sym] = _c_ts
 
     while running:
         try:
@@ -870,12 +1035,21 @@ def run_daemon(interval_sec: int = 20, run_once: bool = False, port: int = 7497)
             net_liq = account_summary.get("net_liquidation", 1000000.0)
             account_id = account_summary.get("account_id", "未連線")
 
-            # 同步當日 IBKR 歷史成交回報至 SQLite trade_logs
+            # 同步當日 IBKR 歷史成交回報至 SQLite trade_logs，並回補近期平倉冷卻鎖
             if is_connected and iterations == 1:
                 try:
                     engine.sync_today_executions()
                 except Exception as sync_e:
                     logger.debug(f"初始成交同步: {sync_e}")
+                seeded_after_sync = seed_recent_close_times_from_db(now, COOLDOWN_SECONDS)
+                for _c_sym, _c_ts in seeded_after_sync.items():
+                    if _c_ts > last_close_times.get(_c_sym, datetime.min):
+                        last_close_times[_c_sym] = _c_ts
+                if seeded_after_sync:
+                    add_recent_log(
+                        f"🧊 【啟動回補平倉冷卻鎖】沿用近 {COOLDOWN_SECONDS // 60} 分鐘平倉紀錄: "
+                        + ", ".join(f"{k}@{v.strftime('%H:%M:%S')}" for k, v in seeded_after_sync.items())
+                    )
 
             if is_connected and not engine._news_sub_contract:
                 try:
@@ -1249,6 +1423,7 @@ def run_daemon(interval_sec: int = 20, run_once: bool = False, port: int = 7497)
                     # 抓取當前帳戶持倉字典與精確合約明細 (按 conId 隔離，防止跨月期貨覆寫與誤平)
                     pos_dict = {}
                     pos_entries_by_sym = {}
+                    positions_fetch_ok = False
                     try:
                         current_positions = engine.ib.positions()
                         for p in current_positions:
@@ -1270,8 +1445,28 @@ def run_daemon(interval_sec: int = 20, run_once: bool = False, port: int = 7497)
                             for k_reg in keys_to_register:
                                 pos_dict[k_reg] = pos_dict.get(k_reg, 0.0) + qty_f
                                 pos_entries_by_sym.setdefault(k_reg, []).append((p.contract, qty_f))
+                        positions_fetch_ok = True
                     except Exception as pos_e:
                         logger.warning(f"持倉字典抓取異常: {pos_e}")
+
+                    # v1.26.0 P0：追蹤 !=0 -> 0 部位平倉轉移，獨立啟動 45 分鐘平倉冷卻鎖
+                    if positions_fetch_ok:
+                        curr_asset_positions = {
+                            s: float(pos_dict.get(s, 0.0) or pos_dict.get(s.replace("/", ""), 0.0))
+                            for s in ASSET_CONFIG
+                        }
+                        if prev_positions_initialized:
+                            newly_closed_syms = update_post_close_cooldowns(
+                                prev_tracked_positions, curr_asset_positions, last_close_times, now
+                            )
+                            for c_sym in newly_closed_syms:
+                                add_recent_log(
+                                    f"🧊 【平倉冷卻鎖啟動】偵測到 {c_sym} 部位歸零，強制鎖定新開倉 {COOLDOWN_SECONDS // 60} 分鐘以杜絕報復性秒重進。"
+                                )
+                        else:
+                            prev_positions_initialized = True
+                        prev_tracked_positions.clear()
+                        prev_tracked_positions.update(curr_asset_positions)
 
                     # 6. 多資產動態 ATR 訂價與多空體制狀態機執行迴圈
                     for sym, cfg in ASSET_CONFIG.items():
@@ -1282,11 +1477,6 @@ def run_daemon(interval_sec: int = 20, run_once: bool = False, port: int = 7497)
                         if sess_code not in allowed_sessions:
                             if is_symbol_enabled_for_new_entries(sym, cfg):
                                 add_recent_log(f"⏸️ {sym} 非當前【{sess_name}】活躍標的 (策略僅限定在 {allowed_sessions} 開倉)，進入觀望。")
-                            continue
-
-                        # 美股指數期貨開盤前 10 分鐘靜默期保護 (22:30 ~ 22:40)
-                        if cfg.get("is_index") and quiet_period and is_symbol_enabled_for_new_entries(sym, cfg):
-                            add_recent_log(f"⏳ 美股開盤前 10 分鐘靜默期 (22:30-22:40)，暫停 {sym} 開倉以規避流動性衝擊與滑價。")
                             continue
 
                         # 體制判斷 (純技術面 50EMA ± 遲滯帶狀態機，廢除 NEUTRAL 情緒強推開倉)
@@ -1350,6 +1540,7 @@ def run_daemon(interval_sec: int = 20, run_once: bool = False, port: int = 7497)
                                         f"✅ {pc_local} 原合約平倉單已送出 ({close_side} {abs(pq):.0f}, Order ID {close_order.orderId})。"
                                     )
                                 last_order_times[sym] = now
+                                last_close_times[sym] = now
                                 last_netting_times[sym] = now
                             # 只要該標的仍有在倉部位（無論順勢續抱或剛處理完沖銷/異常鎖定），絕不進入新開倉邏輯
                             continue
@@ -1359,30 +1550,50 @@ def run_daemon(interval_sec: int = 20, run_once: bool = False, port: int = 7497)
                         if not is_symbol_enabled_for_new_entries(sym, cfg):
                             continue
 
+                        # 0.5 美股現貨正規交易時段對齊 (v1.26.0 America/New_York 09:30-16:00，自動處理冬令/夏令切換)
+                        if (cfg.get("is_index") or cfg.get("sec") == "STK") and not is_us_equity_cash_rth(now):
+                            continue
+
+                        # 0.6 美股指數期貨與美股現貨/ETF 開盤前 10 分鐘靜默期保護 (美東 09:30-09:40)
+                        if (cfg.get("is_index") or cfg.get("sec") == "STK") and quiet_period:
+                            add_recent_log(f"⏳ 美股開盤前 10 分鐘靜默期 (美東 09:30-09:40)，暫停 {sym} 開倉以規避流動性衝擊與滑價。")
+                            continue
+
+                        # 0.7 每週三 EIA 原油庫存數據保護窗 (美東週三 10:15-11:15，僅針對 /MCL 新開倉)
+                        if sym == "/MCL" and is_eia_inventory_window(now):
+                            add_recent_log("⏳ 進入每週三 EIA 原油庫存數據保護窗 (美東 10:15-11:15)，暫停 /MCL 新開倉以規避雙向掃損。")
+                            continue
+
                         # 1. 全品種 15M ADX >= 20 震盪濾網 (阻斷無趨勢反覆洗盤失血)
                         if eff_adx < ADX_MIN_THRESHOLD:
                             add_recent_log(f"⚠️ {sym} 15M ADX ({eff_adx:.1f}) < {ADX_MIN_THRESHOLD}，處於無趨勢震盪區間，禁止新開倉！")
                             continue
 
-                        # 2. 週末休市前夕禁開新倉保護窗 (台北時間週六 03:00~05:00)，防止抱倉承受 48 小時週末跳空風險
+                        # 2. 週末休市前夕禁開新倉保護窗 (美東週五 14:00 起至週六 05:00 TST)，防止抱倉承受 48 小時週末跳空風險
                         if is_weekend_entry_cutoff(now):
-                            add_recent_log(f"⏳ 進入週末收盤前保護窗 (週六 03:00-05:00 TST)，禁止 {sym} 開立新倉以規避週末跳空風險。")
+                            add_recent_log(f"⏳ 進入週末收盤前保護窗 (美東週五 14:00 起)，禁止 {sym} 開立新倉以規避週末跳空風險。")
                             continue
 
-                        # 3. 美股現股/ETF (TLT) 收盤前 60 分鐘禁開新倉 (04:00~05:00 TST)，杜絕隔夜裸倉跳空
+                        # 3. 美股現股/ETF (TLT) 收盤前 60 分鐘禁開新倉 (美東 15:00-16:00)，杜絕隔夜裸倉跳空
                         if cfg.get("sec") == "STK" and is_equity_close_cutoff(now):
-                            add_recent_log(f"⏳ {sym} 進入美股收盤前 60 分鐘保護窗 (04:00-05:00 TST)，禁止新開現股倉以避免隔夜跳空。")
+                            add_recent_log(f"⏳ {sym} 進入美股收盤前 60 分鐘保護窗 (美東 15:00-16:00)，禁止新開現股倉以避免隔夜跳空。")
                             continue
 
-                        # 3. 分時段配額上限檢查 (Session-Aware Quota)
+                        # 4. 分時段配額上限檢查 (Session-Aware Quota)
                         session_quota = cfg.get("session_quotas", {}).get(sess_code, 3)
                         if session_trades_counter.get(sym, 0) >= session_quota:
                             add_recent_log(f"⏸️ {sym} 已達當前時段【{sess_name}】開倉上限 ({session_quota} 次)，啟動時段頻率節流。")
                             continue
 
-                        # 4. 冷卻時間檢查
-                        time_since_last = (now - last_order_times.get(sym, datetime.min)).total_seconds()
-                        if time_since_last <= COOLDOWN_SECONDS:
+                        # 5. 雙重冷卻時間檢查 (平倉冷卻鎖 + 下單冷卻期，不受陳舊未成交單撤單重置影響)
+                        in_cd, cd_reason, cd_rem = is_in_entry_cooldown(
+                            sym, now, last_order_times, last_close_times, COOLDOWN_SECONDS
+                        )
+                        if in_cd:
+                            if cd_reason == "post_close" and iterations % 15 == 1:
+                                add_recent_log(
+                                    f"🧊 {sym} 處於平倉冷卻鎖定中 (剩餘 {cd_rem / 60.0:.1f} 分鐘)，阻擋報復性反覆進場。"
+                                )
                             continue
 
                         # Case 5: curr_pos == 0 (無持倉淨敞口)，若已在活動委託名單中則不重複下單
@@ -1503,6 +1714,13 @@ def run_daemon(interval_sec: int = 20, run_once: bool = False, port: int = 7497)
                 "daily_trades_counter": dict(daily_trades_counter),
                 "last_daily_report_date": last_daily_report_date,
                 "is_quiet_period": is_session_open_quiet_period(now),
+                "is_us_equity_cash_rth": is_us_equity_cash_rth(now),
+                "is_eia_window": is_eia_inventory_window(now),
+                "post_close_cooldown_symbols": {
+                    k: round(max(0.0, COOLDOWN_SECONDS - (now - v).total_seconds()) / 60.0, 1)
+                    for k, v in last_close_times.items()
+                    if 0 <= (now - v).total_seconds() <= COOLDOWN_SECONDS
+                },
                 "asset_regimes": cached_regimes,
                 "recent_logs": recent_logs[-10:]
             }

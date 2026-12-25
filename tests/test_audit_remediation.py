@@ -876,6 +876,109 @@ class TestWeeklyAuditP0P1P2Fixes(unittest.TestCase):
         self.assertEqual(len(zero_imps), 1)
         self.assertIn("當週無平倉往返", zero_imps[0])
 
+    def test_v1260_post_close_cooldown_stops_and_dst_guards(self):
+        """驗證 v1.26.0 聖誕升級：平倉 45 分鐘冷卻鎖、高原驗證差異化停損、美東冬/夏令自動對齊與 EIA 窗口"""
+        import tempfile
+        from scripts.daemon_auto_trader import (
+            ASSET_CONFIG,
+            COOLDOWN_SECONDS,
+            compute_volatility_sized_quantity,
+            update_post_close_cooldowns,
+            is_in_entry_cooldown,
+            seed_recent_close_times_from_db,
+            is_us_equity_cash_rth,
+            is_session_open_quiet_period,
+            is_equity_close_cutoff,
+            is_weekend_entry_cutoff,
+            is_eia_inventory_window,
+        )
+
+        # 1. 高原驗證差異化停損/停利參數 (保護 /MGC q_min=1 美元下限，壓制 /M2K 低波動過槓桿)
+        self.assertEqual(ASSET_CONFIG["/M2K"]["k2"], 2.4)
+        self.assertEqual(ASSET_CONFIG["/M2K"]["k3"], 3.6)
+        self.assertEqual(ASSET_CONFIG["/M2K"]["min_sl"], 6.0)
+        self.assertEqual(ASSET_CONFIG["/MGC"]["k2"], 2.0)
+        self.assertEqual(ASSET_CONFIG["/MGC"]["k3"], 3.0)
+        self.assertEqual(ASSET_CONFIG["/MCL"]["k2"], 2.2)
+        self.assertEqual(ASSET_CONFIG["/MCL"]["k3"], 3.3)
+        self.assertEqual(ASSET_CONFIG["TLT"]["k2"], 2.0)
+        self.assertEqual(ASSET_CONFIG["TLT"]["k3"], 3.0)
+        # 驗證風控定規模嚴格納入 min_sl 下限 (TLT 低波動 ATR=0.10 + risk_budget=$100 -> 250 股，非過量 300 股)
+        self.assertEqual(compute_volatility_sized_quantity("TLT", ASSET_CONFIG["TLT"], 0.10, risk_budget=100.0), 250)
+
+        # 2. P0 平倉 45 分鐘冷卻鎖：!=0 -> 0 轉移啟動鎖定，且不受陳舊單撤單重置 last_order_times 影響
+        t0 = datetime(2026, 12, 24, 22, 41, 2)
+        prev_pos = {"/M2K": 3.0, "/MCL": -2.0, "/MGC": 0.0}
+        curr_pos = {"/M2K": 0.0, "/MCL": -2.0, "/MGC": 0.0}
+        last_close_map = {}
+        last_order_map = {"/M2K": datetime(2026, 12, 24, 21, 50, 0)}
+
+        closed = update_post_close_cooldowns(prev_pos, curr_pos, last_close_map, t0)
+        self.assertEqual(closed, ["/M2K"])
+        # 模擬 15 秒後重進（且即使 last_order_times 被陳舊撤單清為 datetime.min，仍必須鎖死）
+        last_order_map["/M2K"] = datetime.min
+        in_cd, reason, rem = is_in_entry_cooldown("/M2K", t0 + timedelta(seconds=15), last_order_map, last_close_map, COOLDOWN_SECONDS)
+        self.assertTrue(in_cd)
+        self.assertEqual(reason, "post_close")
+        self.assertAlmostEqual(rem, COOLDOWN_SECONDS - 15, delta=0.5)
+        # 45 分鐘 + 1 秒後解除冷卻鎖
+        in_cd_after, _, _ = is_in_entry_cooldown("/M2K", t0 + timedelta(seconds=COOLDOWN_SECONDS + 1), last_order_map, last_close_map, COOLDOWN_SECONDS)
+        self.assertFalse(in_cd_after)
+
+        # 2b. 啟動時從 trade_logs 唯讀回補最近 45 分鐘內平倉成交，防止重啟繞過冷卻鎖
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_db = os.path.join(tmpdir, "test_seed.db")
+            conn = sqlite3.connect(tmp_db)
+            c = conn.cursor()
+            c.execute("CREATE TABLE trade_logs (id INTEGER PRIMARY KEY AUTOINCREMENT, timestamp TEXT, symbol TEXT, pnl REAL)")
+            c.execute("INSERT INTO trade_logs (timestamp, symbol, pnl) VALUES (?, ?, ?)", ("2026-12-24 22:30:00", "M2K", -118.60))
+            c.execute("INSERT INTO trade_logs (timestamp, symbol, pnl) VALUES (?, ?, ?)", ("2026-12-24 22:35:00", "/MCL", 0.0))  # 開倉單 pnl=0 不應觸發
+            c.execute("INSERT INTO trade_logs (timestamp, symbol, pnl) VALUES (?, ?, ?)", ("2026-12-24 20:00:00", "/MGC", 85.0))   # 超過 45 分鐘不應觸發
+            conn.commit()
+            conn.close()
+
+            seeded = seed_recent_close_times_from_db(datetime(2026, 12, 24, 22, 45, 0), COOLDOWN_SECONDS, db_path=tmp_db)
+            self.assertIn("/M2K", seeded)
+            self.assertNotIn("/MCL", seeded)
+            self.assertNotIn("/MGC", seeded)
+
+        # 3. 美東冬令 (2026-12-23 EST) vs 夏令 (2026-07-15 EDT) 自動對齊驗證
+        # 3a. 美股現金正規交易時段 (ET 09:30~16:00)
+        self.assertFalse(is_us_equity_cash_rth(datetime(2026, 12, 23, 22, 0)))   # 冬令 22:00 TST = 09:00 EST (盤前阻擋!)
+        self.assertTrue(is_us_equity_cash_rth(datetime(2026, 12, 23, 22, 30)))   # 冬令 22:30 TST = 09:30 EST
+        self.assertTrue(is_us_equity_cash_rth(datetime(2026, 12, 24, 4, 59)))    # 冬令 04:59 TST = 15:59 EST
+        self.assertFalse(is_us_equity_cash_rth(datetime(2026, 12, 24, 5, 0)))    # 冬令 05:00 TST = 16:00 EST
+        self.assertFalse(is_us_equity_cash_rth(datetime(2026, 7, 15, 21, 29)))   # 夏令 21:29 TST = 09:29 EDT
+        self.assertTrue(is_us_equity_cash_rth(datetime(2026, 7, 15, 21, 30)))    # 夏令 21:30 TST = 09:30 EDT
+        self.assertTrue(is_us_equity_cash_rth(datetime(2026, 7, 16, 3, 59)))     # 夏令 03:59 TST = 15:59 EDT
+        self.assertFalse(is_us_equity_cash_rth(datetime(2026, 7, 16, 4, 0)))     # 夏令 04:00 TST = 16:00 EDT
+
+        # 3b. 開盤 10 分鐘靜默期 (ET 09:30~09:40)
+        self.assertTrue(is_session_open_quiet_period(datetime(2026, 12, 23, 22, 35)))   # 冬令 22:35 TST
+        self.assertFalse(is_session_open_quiet_period(datetime(2026, 12, 23, 21, 35)))  # 冬令 21:35 TST
+        self.assertTrue(is_session_open_quiet_period(datetime(2026, 7, 15, 21, 35)))    # 夏令 21:35 TST
+        self.assertFalse(is_session_open_quiet_period(datetime(2026, 7, 15, 22, 35)))   # 夏令 22:35 TST
+
+        # 3c. 美股現股收盤前 60 分鐘 (ET 15:00~16:00)
+        self.assertTrue(is_equity_close_cutoff(datetime(2026, 7, 16, 3, 30)))    # 夏令 03:30 TST = 15:30 EDT
+        self.assertFalse(is_equity_close_cutoff(datetime(2026, 7, 16, 4, 30)))   # 夏令 04:30 TST = 16:30 EDT
+
+        # 3d. 週末跳空防護窗 (夏令週六 02:00~05:00 TST 全覆蓋至 WEEKEND_CLOSED 接管，無 04:00~05:00 缺口)
+        self.assertFalse(is_weekend_entry_cutoff(datetime(2026, 7, 18, 1, 59)))  # 夏令週六 01:59 TST = 週五 13:59 EDT
+        self.assertTrue(is_weekend_entry_cutoff(datetime(2026, 7, 18, 2, 0)))    # 夏令週六 02:00 TST = 週五 14:00 EDT
+        self.assertTrue(is_weekend_entry_cutoff(datetime(2026, 7, 18, 4, 30)))   # 夏令週六 04:30 TST = 週五 16:30 EDT
+        self.assertFalse(is_weekend_entry_cutoff(datetime(2026, 7, 18, 5, 0)))   # 夏令週六 05:00 TST -> WEEKEND_CLOSED
+
+        # 3e. 每週三 EIA 原油庫存數據保護窗 (ET 週三 10:15~11:15)
+        self.assertFalse(is_eia_inventory_window(datetime(2026, 12, 23, 23, 14)))  # 冬令 23:14 TST = 10:14 EST
+        self.assertTrue(is_eia_inventory_window(datetime(2026, 12, 23, 23, 15)))   # 冬令 23:15 TST = 10:15 EST
+        self.assertTrue(is_eia_inventory_window(datetime(2026, 12, 24, 0, 14)))    # 冬令跨日 00:14 TST = 週三 11:14 EST
+        self.assertFalse(is_eia_inventory_window(datetime(2026, 12, 24, 0, 15)))   # 冬令跨日 00:15 TST = 週三 11:15 EST
+        self.assertFalse(is_eia_inventory_window(datetime(2026, 7, 15, 22, 14)))   # 夏令 22:14 TST = 10:14 EDT
+        self.assertTrue(is_eia_inventory_window(datetime(2026, 7, 15, 22, 30)))    # 夏令 22:30 TST = 10:30 EDT
+        self.assertTrue(is_eia_inventory_window(datetime(2026, 7, 15, 23, 14)))    # 夏令 23:14 TST = 11:14 EDT
+        self.assertFalse(is_eia_inventory_window(datetime(2026, 7, 15, 23, 15)))   # 夏令 23:15 TST = 11:15 EDT
+
 
 if __name__ == "__main__":
     unittest.main()

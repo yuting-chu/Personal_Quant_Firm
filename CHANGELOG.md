@@ -4,6 +4,29 @@
 
 ---
 
+## [1.26.0] - 2026-12-25
+
+### 🎄 聖誕休市三合一實盤升級：平倉 45 分鐘冷卻鎖、高原驗證差異化停損、美東冬/夏令自動對齊與 EIA 保護窗
+
+#### 風控與交易架構升級 (Risk & Execution Hardening)
+- **🧊 P0 平倉後 45 分鐘冷卻鎖 (`scripts/daemon_auto_trader.py`)**：
+  - 根治實盤中「持倉逾 45 分鐘遭停損/停利平倉後，因原 `last_order_times` 僅在開倉時寫入，導致 10~51 秒內立刻報復性重進並連續打損」之結構漏洞（如 `12/24 22:41:02 -> 22:41:17` `/M2K` 止損後 15 秒重進）。
+  - 新增獨立狀態 `last_close_times` 與 `prev_tracked_positions`，透過 `update_post_close_cooldowns()` 監測部位 `!=0 -> 0` 歸零轉移（並於 `Position Netting` 沖銷時同步寫入），搭配雙重守衛 `is_in_entry_cooldown()`，徹底與陳舊單撤單重置隔離；啟動時由 `seed_recent_close_times_from_db()` 唯讀回補 `trade_logs` 近 45 分鐘平倉紀錄，防止重啟繞過冷卻鎖。
+- **📐 P1 高原驗證差異化停損參數與週三 EIA 原油保護窗 (`scripts/daemon_auto_trader.py`)**：
+  - 依據 60 日樣本內外 Walk-Forward 與 `q_min` 單口美元風險下限壓力測試，調整三檔期貨參數（維持 `TLT` 既有 `k2=2.0 / k3=3.0`）：
+    - **`/M2K`**：`k2: 1.8 → 2.4`、`k3: 2.8 → 3.6`、`min_sl: 4.0 → 6.0`（放寬噪音容忍度並壓制低波動過槓桿）。
+    - **`/MGC`**：`k2: 1.8 → 2.0`、`k3: 2.8 → 3.0`（嚴守 `q_min=1` 單口尾端虧損下限）。
+    - **`/MCL`**：`k2: 2.0 → 2.2`、`k3: 3.0 → 3.3`（IS/OOS 雙正收益高原點），並新增 **`is_eia_inventory_window()`**（美東每週三 `10:15–11:15`，自動對應冬令台北週三 `23:15–00:15` / 夏令 `22:15–23:15`），於 EIA 庫存數據窗阻斷 `/MCL` 新開倉。
+  - 同步對齊 `compute_volatility_sized_quantity()` 採用 `max(k2 * atr_val, min_sl)`，消除定規模公式與實際 IBKR 掛單停損距離不一致之誤差。
+- **🕒 P1 美東時區 (`America/New_York`) 冬／夏令自動對齊 (`scripts/daemon_auto_trader.py`)**：
+  - 導入 `zoneinfo.ZoneInfo("America/New_York")` 與 `_to_new_york_time()`，全面升級既有台北硬編碼時段守衛：
+    - 新增 **`is_us_equity_cash_rth()`**（美東週一至週五 `09:30–16:00`），限定美股指數期貨（`/M2K` 等）與現股 ETF（`TLT`）新開倉，消除冬令 `21:30–22:30 TST` 低流動性盤前假訊號；既有部位仍保有保本停損與淨部位沖銷保護。
+    - 全面升級 `is_session_open_quiet_period()`（美東 `09:30–09:40`，同時保護指數期貨與現股 ETF）、`is_equity_close_cutoff()`（美東 `15:00–16:00`）與 `is_weekend_entry_cutoff()`（美東週五 `14:00` 起至台北週六 `05:00 WEEKEND_CLOSED` 接管，冬夏令均無防護缺口）。
+- **🧪 擴充單元測試 (`tests/test_audit_remediation.py`)**：
+  - 新增 `test_v1260_post_close_cooldown_stops_and_dst_guards`，涵蓋差異化停損、平倉冷卻鎖、SQLite 啟動回補、冬/夏令 5 組美東時區守衛與 EIA 跨日邊界，全專案 **63 項單元測試 100% 通過**。
+
+---
+
 ## [1.25.2] - 2026-12-23
 
 ### 📝 重構每日／每週交易報告改進診斷為數據驅動，校正 `2026-12-20` 週報審計紀錄
