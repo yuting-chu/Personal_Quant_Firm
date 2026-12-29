@@ -19,6 +19,7 @@ import numpy as np
 import yfinance as yf
 import plotly.express as px
 import plotly.graph_objects as go
+import math
 import os
 
 from modules.tradingview import render_tv_chart
@@ -27,6 +28,8 @@ from modules.database import save_macro_report
 from modules.time_utils import get_taipei_datestr
 from modules.atlas_client import (
     DEFAULT_ATLAS_API_URL,
+    fetch_capex_pulse_readonly,
+    fetch_lead_lag_highlights_readonly,
     fetch_supply_chain_briefing,
     format_briefing_markdown,
     format_briefing_for_llm_prompt,
@@ -37,6 +40,83 @@ from views.tab_macro import fetch_macro_matrix
 @st.cache_data(ttl=300, show_spinner=False)
 def _load_industry_atlas_briefing():
     return fetch_supply_chain_briefing()
+
+
+@st.cache_data(ttl=300, show_spinner=False)
+def _load_industry_atlas_capex_pulse():
+    return fetch_capex_pulse_readonly()
+
+
+@st.cache_data(ttl=300, show_spinner=False)
+def _load_industry_atlas_lead_lag_highlights():
+    return fetch_lead_lag_highlights_readonly()
+
+
+def _safe_finite_num(val):
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        f = float(val)
+    except (TypeError, ValueError):
+        return None
+    return f if math.isfinite(f) else None
+
+
+def _build_lead_lag_tables(lead_lag_highlights: dict):
+    """將 Atlas Phase 8 Lead-Lag 與強烈殘差背離摘要轉為兩張唯讀展示用 DataFrame。"""
+    if not isinstance(lead_lag_highlights, dict) or not lead_lag_highlights.get("available"):
+        return pd.DataFrame(), pd.DataFrame()
+
+    lead_rows = []
+    for item in (lead_lag_highlights.get("top_consistent_leads") or [])[:5]:
+        if not isinstance(item, dict):
+            continue
+        q_v = _safe_finite_num(item.get("min_qvalue"))
+        lag_v = item.get("best_lag_weeks")
+        beta_v = _safe_finite_num(item.get("cum_beta"))
+        lead_rows.append(
+            {
+                "上游企業": f"{item.get('source_name_zh', '-')} ({item.get('source_ticker', '-')})",
+                "下游企業": f"{item.get('target_name_zh', '-')} ({item.get('target_ticker', '-')})",
+                "領先方向": item.get("signal_type_zh") or item.get("signal_type") or "-",
+                "最小 q 值": f"{q_v:.4f}" if q_v is not None else "N/A",
+                "最佳領先週": f"{int(lag_v)}w" if lag_v is not None else "N/A",
+                "累積 β": f"{beta_v:+.2f}" if beta_v is not None else "N/A",
+                "跨市場": "是" if item.get("is_cross_border") else "同市場",
+            }
+        )
+
+    div_rows = []
+    for item in (lead_lag_highlights.get("top_strong_divergences") or [])[:5]:
+        if not isinstance(item, dict):
+            continue
+        mz = _safe_finite_num(item.get("max_abs_zscore"))
+        z4 = _safe_finite_num(item.get("divergence_zscore_4w"))
+        s4 = _safe_finite_num(item.get("divergence_spread_4w_pct"))
+        z12 = _safe_finite_num(item.get("divergence_zscore_12w"))
+        s12 = _safe_finite_num(item.get("divergence_spread_12w_pct"))
+        cell_4w = (
+            f"Z={z4:+.2f} ({s4:+.1f}%)"
+            if (z4 is not None and s4 is not None)
+            else (f"Z={z4:+.2f}" if z4 is not None else "N/A")
+        )
+        cell_12w = (
+            f"Z={z12:+.2f} ({s12:+.1f}%)"
+            if (z12 is not None and s12 is not None)
+            else (f"Z={z12:+.2f}" if z12 is not None else "N/A")
+        )
+        div_rows.append(
+            {
+                "上游企業": f"{item.get('source_name_zh', '-')} ({item.get('source_ticker', '-')})",
+                "下游企業": f"{item.get('target_name_zh', '-')} ({item.get('target_ticker', '-')})",
+                "背離狀態": item.get("divergence_status_zh") or item.get("divergence_status") or "-",
+                "max|Z|": round(mz, 2) if mz is not None else None,
+                "4W Z / 價差(%)": cell_4w,
+                "12W Z / 價差(%)": cell_12w,
+            }
+        )
+
+    return pd.DataFrame(lead_rows), pd.DataFrame(div_rows)
 
 
 def _has_quarterly_cycle_data(cycle_counts: dict) -> bool:
@@ -652,84 +732,198 @@ def render(api_key: str):
     # 4. 🔗 全球半導體與 AI 供應鏈研究簡報與估值防呆圖 (Atlas 唯讀實證，免問 AI 直接閱讀)
     # ==========================================
     st.markdown("#### 🔗 全球半導體與 AI 供應鏈研究簡報與估值防呆 (Atlas 唯讀實證)")
-    atlas_briefing = _load_industry_atlas_briefing()
+    atlas_briefing = {"available": False, "source_mode": "offline", "caveat": "Atlas 目前離線，暫不顯示供應鏈實證簡報。"}
+    atlas_capex_pulse = None
+    atlas_lead_lag = None
 
-    if atlas_briefing.get("available"):
-        st.caption(
-            f"無需觸發 AI 即可直接檢視最新實證圖表與研報摘要｜來源：`{atlas_briefing.get('source_label')}`｜"
-            f"財報基準時間：`{atlas_briefing.get('as_of_date', 'N/A')}`"
-        )
-        universe_stats = atlas_briefing.get("universe_stats") or {}
-        cycle_counts = universe_stats.get("cycle_phase_counts") or {}
-        if _has_quarterly_cycle_data(cycle_counts):
-            total_nodes = int(universe_stats.get("total_nodes") or 0)
-            pure_play_count = int(universe_stats.get("pure_play_count") or 0)
-            c_ph1, c_ph2, c_ph3, c_ph4 = st.columns(4)
-            c_ph1.metric(
-                "🔴 見頂反轉警戒",
-                f"{int(cycle_counts.get('PEAK_ROLLOVER_ALERT', 0))} 家",
-                "毛利下滑 / 庫存裂縫",
-                delta_color="off",
-            )
-            c_ph2.metric(
-                "🟠 高檔擴張(仍緊)",
-                f"{int(cycle_counts.get('LATE_CYCLE_EXPANSION', 0))} 家",
-                "高檔動能尚未轉弱",
-                delta_color="off",
-            )
-            c_ph3.metric(
-                "🟡 庫存堆積觀察",
-                f"{int(cycle_counts.get('INVENTORY_BUILD_WATCH', 0))} 家",
-                "DIO / 庫存增速偏高",
-                delta_color="off",
-            )
-            c_ph4.metric(
-                "🔵 低谷去庫存築底",
-                f"{int(cycle_counts.get('TROUGH_DESTOCKING', 0))} 家",
-                "去化庫存與利潤修復",
-                delta_color="off",
-            )
+    try:
+        atlas_briefing = _load_industry_atlas_briefing()
+        try:
+            atlas_capex_pulse = _load_industry_atlas_capex_pulse()
+        except Exception:
+            atlas_capex_pulse = None
+        try:
+            atlas_lead_lag = _load_industry_atlas_lead_lag_highlights()
+        except Exception:
+            atlas_lead_lag = None
+
+        if atlas_briefing.get("available"):
             st.caption(
-                f"全圖譜 {total_nodes} 節點口徑（含母公司/部門）；"
-                f"下方散點圖與拐點清單聚焦純業務 {pure_play_count} 家 (`STANDALONE_EQUITY`)"
+                f"無需觸發 AI 即可直接檢視最新實證圖表與研報摘要｜來源：`{atlas_briefing.get('source_label')}`｜"
+                f"財報基準時間：`{atlas_briefing.get('as_of_date', 'N/A')}`"
             )
-
-        col_sc_left, col_sc_right = st.columns([1.45, 1.0])
-        with col_sc_left:
-            scatter_fig = build_atlas_cycle_scatter_fig(atlas_briefing)
-            if scatter_fig is not None:
-                st.plotly_chart(scatter_fig, use_container_width=True)
-        with col_sc_right:
-            bn_fig = build_atlas_bottleneck_bar_fig(atlas_briefing)
-            if bn_fig is not None:
-                st.plotly_chart(bn_fig, use_container_width=True)
-
-        with st.container(border=True):
-            st.markdown(
-                format_briefing_markdown(
-                    atlas_briefing,
-                    section_heading="##### 📋 全球半導體與 AI 供應鏈瓶頸、景氣陷阱與出口管制簡報",
+            universe_stats = atlas_briefing.get("universe_stats") or {}
+            cycle_counts = universe_stats.get("cycle_phase_counts") or {}
+            if _has_quarterly_cycle_data(cycle_counts):
+                total_nodes = int(universe_stats.get("total_nodes") or 0)
+                pure_play_count = int(universe_stats.get("pure_play_count") or 0)
+                c_ph1, c_ph2, c_ph3, c_ph4 = st.columns(4)
+                c_ph1.metric(
+                    "🔴 見頂反轉警戒",
+                    f"{int(cycle_counts.get('PEAK_ROLLOVER_ALERT', 0))} 家",
+                    "毛利下滑 / 庫存裂縫",
+                    delta_color="off",
                 )
-            )
-
-        with st.expander("🗺️ 開啟 Atlas 互動供應鏈全景圖譜 (單埠 ?embed=1)", expanded=False):
-            if atlas_briefing.get("source_mode") == "http_live":
+                c_ph2.metric(
+                    "🟠 高檔擴張(仍緊)",
+                    f"{int(cycle_counts.get('LATE_CYCLE_EXPANSION', 0))} 家",
+                    "高檔動能尚未轉弱",
+                    delta_color="off",
+                )
+                c_ph3.metric(
+                    "🟡 庫存堆積觀察",
+                    f"{int(cycle_counts.get('INVENTORY_BUILD_WATCH', 0))} 家",
+                    "DIO / 庫存增速偏高",
+                    delta_color="off",
+                )
+                c_ph4.metric(
+                    "🔵 低谷去庫存築底",
+                    f"{int(cycle_counts.get('TROUGH_DESTOCKING', 0))} 家",
+                    "去化庫存與利潤修復",
+                    delta_color="off",
+                )
                 st.caption(
-                    f"嚴格唯讀互動嵌入（`{DEFAULT_ATLAS_API_URL}/?embed=1`）｜"
-                    f"[於新分頁開啟完整 Atlas 單埠戰情室]({DEFAULT_ATLAS_API_URL})"
+                    f"全圖譜 {total_nodes} 節點口徑（含母公司/部門）；"
+                    f"下方散點圖與拐點清單聚焦純業務 {pure_play_count} 家 (`STANDALONE_EQUITY`)"
                 )
-                components.iframe(
-                    f"{DEFAULT_ATLAS_API_URL}/?embed=1",
-                    height=640,
-                    scrolling=True,
+
+            # 💰 AI 算力 CapEx 脈衝條（緊接 Phase 6 四張週期卡下方，嚴格唯讀＋005930.KS 去重）
+            if isinstance(atlas_capex_pulse, dict) and atlas_capex_pulse.get("available"):
+                csp_coh = atlas_capex_pulse.get("hyperscalers_csp") or (
+                    atlas_capex_pulse.get("cohorts") or {}
+                ).get("HYPERSCALERS_CSP")
+                fab_coh = atlas_capex_pulse.get("fab_memory_capex_anchors") or (
+                    atlas_capex_pulse.get("cohorts") or {}
+                ).get("FAB_MEMORY_CAPEX_ANCHORS")
+                if csp_coh or fab_coh:
+                    st.markdown("##### 💰 AI 算力 CapEx 脈衝（季度 GAAP 資本支出｜唯一母公司去重）")
+                    c_cx1, c_cx2 = st.columns(2)
+                    if isinstance(csp_coh, dict):
+                        csp_q = csp_coh.get("latest_quarter_label") or "最新季"
+                        csp_latest = _safe_finite_num(csp_coh.get("latest_quarter_total_capex_usd_bil"))
+                        csp_yoy = _safe_finite_num(csp_coh.get("weighted_yoy_pct"))
+                        csp_ttm = _safe_finite_num(csp_coh.get("ttm_total_capex_usd_bil"))
+                        csp_int = _safe_finite_num(csp_coh.get("weighted_capex_intensity_pct"))
+                        csp_reg = csp_coh.get("cohort_pulse_regime_zh") or csp_coh.get("cohort_pulse_regime") or "-"
+                        csp_delta_parts = []
+                        if csp_yoy is not None:
+                            csp_delta_parts.append(f"YoY {csp_yoy:+.1f}%")
+                        if csp_ttm is not None:
+                            csp_delta_parts.append(f"4Q TTM ${csp_ttm:,.2f}B")
+                        c_cx1.metric(
+                            f"☁️ 雲端四巨頭單季 CapEx ({csp_q})",
+                            f"${csp_latest:,.2f}B" if csp_latest is not None else "N/A",
+                            " ｜ ".join(csp_delta_parts) if csp_delta_parts else "N/A",
+                            delta_color="normal" if (csp_yoy is not None and csp_yoy >= 0) else "off",
+                            help=(
+                                f"MSFT / AMZN / GOOGL / META 合計｜營收佔比 "
+                                f"{f'{csp_int:.1f}%' if csp_int is not None else 'N/A'}｜狀態：{csp_reg}"
+                            ),
+                        )
+                    if isinstance(fab_coh, dict):
+                        fab_q = fab_coh.get("latest_quarter_label") or "最新季"
+                        fab_latest = _safe_finite_num(fab_coh.get("latest_quarter_total_capex_usd_bil"))
+                        fab_yoy = _safe_finite_num(fab_coh.get("weighted_yoy_pct"))
+                        fab_ttm = _safe_finite_num(fab_coh.get("ttm_total_capex_usd_bil"))
+                        fab_int = _safe_finite_num(fab_coh.get("weighted_capex_intensity_pct"))
+                        fab_reg = fab_coh.get("cohort_pulse_regime_zh") or fab_coh.get("cohort_pulse_regime") or "-"
+                        fab_delta_parts = []
+                        if fab_yoy is not None:
+                            fab_delta_parts.append(f"YoY {fab_yoy:+.1f}%")
+                        if fab_ttm is not None:
+                            fab_delta_parts.append(f"4Q TTM ${fab_ttm:,.2f}B")
+                        c_cx2.metric(
+                            f"🏭 5 大晶圓/記憶體廠單季 CapEx ({fab_q}，005930.KS 去重)",
+                            f"${fab_latest:,.2f}B" if fab_latest is not None else "N/A",
+                            " ｜ ".join(fab_delta_parts) if fab_delta_parts else "N/A",
+                            delta_color="normal" if (fab_yoy is not None and fab_yoy >= 0) else "off",
+                            help=(
+                                f"TSMC / Samsung (005930.KS 單一計入) / Intel / SK Hynix / Micron｜營收佔比 "
+                                f"{f'{fab_int:.1f}%' if fab_int is not None else 'N/A'}｜狀態：{fab_reg}"
+                            ),
+                        )
+                    st.caption(
+                        f"CapEx 來源：`{atlas_capex_pulse.get('source_label')}`｜基準日：`{atlas_capex_pulse.get('as_of_date', 'N/A')}`｜"
+                        "嚴格依唯一母公司代號去重（005930.KS 僅計入一次）"
+                    )
+
+            col_sc_left, col_sc_right = st.columns([1.45, 1.0])
+            with col_sc_left:
+                scatter_fig = build_atlas_cycle_scatter_fig(atlas_briefing)
+                if scatter_fig is not None:
+                    st.plotly_chart(scatter_fig, use_container_width=True)
+            with col_sc_right:
+                bn_fig = build_atlas_bottleneck_bar_fig(atlas_briefing)
+                if bn_fig is not None:
+                    st.plotly_chart(bn_fig, use_container_width=True)
+
+            with st.container(border=True):
+                st.markdown(
+                    format_briefing_markdown(
+                        atlas_briefing,
+                        section_heading="##### 📋 全球半導體與 AI 供應鏈瓶頸、景氣陷阱與出口管制簡報",
+                        capex_pulse=atlas_capex_pulse,
+                        lead_lag_highlights=atlas_lead_lag,
+                    )
                 )
-            else:
-                st.info(
-                    "💡 Atlas 單埠伺服器 (`:8000`) 目前離線，請雙擊 "
-                    "`Tech_Supply_Chain_Atlas\\run_atlas_server.bat` 啟動即可啟用互動供應鏈全景圖譜與即時 Ghosh 引擎。"
-                )
-    else:
-        st.info(atlas_briefing.get("caveat", "Atlas 目前離線，暫不顯示供應鏈實證簡報。"))
+
+            with st.expander(
+                "📈 展開 Atlas 實證股價領先邊 & 強烈殘差背離表 (|Z| ≥ 2.0，僅供研究)",
+                expanded=False,
+            ):
+                if isinstance(atlas_lead_lag, dict) and atlas_lead_lag.get("available"):
+                    ll_sum = atlas_lead_lag.get("summary") or {}
+                    sync_r = _safe_finite_num(ll_sum.get("synchronous_rate_pct"))
+                    uniq_fdr_r = _safe_finite_num(ll_sum.get("unique_fdr_significant_rate_pct"))
+                    adf_r = _safe_finite_num(ll_sum.get("adf_stationary_edge_rate_pct"))
+                    st.caption(
+                        f"來源：`{atlas_lead_lag.get('source_label')}`｜基準日：`{ll_sum.get('as_of_date', 'N/A')}`｜"
+                        f"已檢定 `{int(ll_sum.get('tested_edges_count') or 0)}` 條邊（`{int(ll_sum.get('unique_tested_ticker_pairs') or 0)}` 組獨立代碼對）｜"
+                        f"有效市場同步：`{f'{sync_r:.1f}%' if sync_r is not None else 'N/A'}`｜"
+                        f"BH-FDR 顯著獨立對：`{f'{uniq_fdr_r:.1f}%' if uniq_fdr_r is not None else 'N/A'}`｜"
+                        f"ADF 定態邊：`{f'{adf_r:.1f}%' if adf_r is not None else 'N/A'}`"
+                    )
+                    leads_df, div_df = _build_lead_lag_tables(atlas_lead_lag)
+                    st.markdown("**① Top 5 穩健顯著領先邊（BH-FDR q < 0.10 且前後半樣本方向一致）**")
+                    if not leads_df.empty:
+                        st.dataframe(leads_df, use_container_width=True, hide_index=True)
+                    else:
+                        st.caption("目前無前後半樣本一致之 BH-FDR 顯著領先邊。")
+
+                    st.markdown("**② Top 5 強烈殘差背離邊（|Z| ≥ 2.0，SPY+SOXX 殘差標準化）**")
+                    if not div_df.empty:
+                        st.dataframe(div_df, use_container_width=True, hide_index=True)
+                    else:
+                        st.caption("目前無 |Z| ≥ 2.0 之強烈殘差背離邊。")
+
+                    st.caption(f"⚠️ {atlas_lead_lag.get('caveat', '僅供實證研究與背離監測參考，非自動交易訊號。')}")
+                else:
+                    st.info(
+                        atlas_lead_lag.get("caveat", "Atlas 實證 Lead-Lag 統計目前離線或資料庫尚無計量統計表。")
+                        if isinstance(atlas_lead_lag, dict)
+                        else "Atlas 實證 Lead-Lag 統計暫時不可用。"
+                    )
+
+            with st.expander("🗺️ 開啟 Atlas 互動供應鏈全景圖譜 (單埠 ?embed=1)", expanded=False):
+                if atlas_briefing.get("source_mode") == "http_live":
+                    st.caption(
+                        f"嚴格唯讀互動嵌入（`{DEFAULT_ATLAS_API_URL}/?embed=1`）｜"
+                        f"[於新分頁開啟完整 Atlas 單埠戰情室]({DEFAULT_ATLAS_API_URL})"
+                    )
+                    components.iframe(
+                        f"{DEFAULT_ATLAS_API_URL}/?embed=1",
+                        height=640,
+                        scrolling=True,
+                    )
+                else:
+                    st.info(
+                        "💡 Atlas 單埠伺服器 (`:8000`) 目前離線，請雙擊 "
+                        "`Tech_Supply_Chain_Atlas\\run_atlas_server.bat` 啟動即可啟用互動供應鏈全景圖譜與即時 Ghosh 引擎。"
+                    )
+        else:
+            st.info(atlas_briefing.get("caveat", "Atlas 目前離線，暫不顯示供應鏈實證簡報。"))
+    except Exception as atlas_sec4_err:
+        st.info(f"💡 Atlas 供應鏈實證區塊暫時不可用（唯讀容錯隔離，不影響其他研究功能）：{atlas_sec4_err}")
 
     st.markdown("---")
 
@@ -761,7 +955,11 @@ def render(api_key: str):
         else:
             with st.spinner("跨資產研究員正在整合宏觀情境、實體供應鏈瓶頸/景氣估值快照、上游成本與選擇權曲面進行深度推演..."):
                 try:
-                    atlas_prompt_block = format_briefing_for_llm_prompt(atlas_briefing)
+                    atlas_prompt_block = format_briefing_for_llm_prompt(
+                        atlas_briefing,
+                        capex_pulse=atlas_capex_pulse,
+                        lead_lag_highlights=atlas_lead_lag,
+                    )
                     prompt = f"""
                     你是一位頂級全球跨資產對衝基金的 Senior Cross-Asset Equity Researcher（首席跨資產產業研究員）。
                     請針對以下產業鏈、底層宏觀計量指標與實體供應鏈實證快照，進行機構級的深度投資分析：

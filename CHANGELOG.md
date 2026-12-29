@@ -4,6 +4,29 @@
 
 ---
 
+## [1.26.1] - 2026-12-29
+
+### 🔗 對接 Atlas Phase 7–9 唯讀研究引擎（複合量×價衝擊、Lead-Lag 實證、AI CapEx 脈衝）與 `12/27` 週報對帳校正
+
+#### 新增與強化 (Added & Enhanced)
+- **🔌 升級唯讀供應鏈研究轉接器 (`modules/atlas_client.py`)**：
+  - **Phase 9 AI 算力 CapEx 脈衝**：新增 `fetch_capex_pulse_readonly()`（優先呼叫 `GET /api/v1/capex/pulse`，逾時 `2.5s` 自動降級至 SQLite `mode=ro` 唯讀計算）與 `_CAPEX_COHORT_SPECS`，涵蓋 `HYPERSCALERS_CSP`（`MSFT/AMZN/GOOGL/META`）與 `FAB_MEMORY_CAPEX_ANCHORS`（五大晶圓代工／記憶體錨點，嚴格以唯一母公司代號去重，`005930.KS` 僅以 `COMP_SAMSUNG_FOUNDRY` 計入一次），具備同幣別 YoY 匹配與嚴格 4Q TTM 檢核。
+  - **Phase 8 跨市場 Lead-Lag 與殘差背離精選**：新增 `fetch_lead_lag_highlights_readonly()`（優先呼叫 `GET /api/v1/econometrics/lead-lag`，離線降級至 SQLite `mode=ro` 並支援舊版無表降級與半樣本方向一致性過濾），嚴格定位為研究監測而非自動交易訊號。
+  - **Phase 7 非重疊複合「量 × 價」正交衝擊模擬**：新增 `run_compound_shock_readonly()`（呼叫 `POST /api/v1/simulate/compound-shock`，強制鎖死 `log_to_db=False` 零寫入）與 `BUILTIN_COMPOUND_SHOCK_SCENARIOS` 兩組預設情境（`taiwan_strait_blockade_plus_tariff` 台海受阻 30%/90d ＋ 美對台 25% 關稅；`jpy_carry_unwind_plus_jp_material_disruption` 日圓急升 15% ＋ 日本關鍵材料 20%/60d 瓶頸）。
+  - 擴充 `format_briefing_markdown()` 與 `format_briefing_for_llm_prompt()` 支援選擇性注入 CapEx 脈衝與 Lead-Lag 精選摘要（100% 向下相容，並新增「非交易訊號」反幻覺防呆鐵律）。
+- **📊 產業與風控唯讀視圖升級 (`views/tab_industry.py` & `views/tab_risk.py`)**：
+  - `tab_industry.py` 於 Phase 6 季報週期卡下方新增唯讀「💰 AI 算力 CapEx 脈衝（季度 GAAP 資本支出｜唯一母公司去重）」指標列與 Lead-Lag 實證精選表格（`_load_industry_atlas_capex_pulse()`、`_load_industry_atlas_lead_lag_highlights()`、`_build_lead_lag_tables()`），全程例外隔離不影響既有板塊行情。
+  - `tab_risk.py` 升級區塊 `7B` 為「💴 Atlas 實體供應鏈宏觀壓力對照（匯率／關稅／量×價複合衝擊與 Implied P/E 重估）」，新增 `_load_atlas_compound_shock_readonly()` 與 `_build_compound_shock_table_rows()`，**零交易核心（`daemon_auto_trader.py`、`ibkr_engine.py`）與風控熔斷異動**。
+- **🧪 擴充自動化回歸測試 (`tests/test_atlas_client.py`)**：
+  - 新增 4 項 Phase 7–9 回歸測試（涵蓋 CapEx `005930.KS` 去重與舊版 Schema 降級、Lead-Lag 離線與真實 `atlas.db` 唯讀驗證、複合衝擊強制 `log_to_db=False` 鎖死及簡報／Prompt 向下相容），Atlas 測試擴充至 **23 項**，全專案 **67 項單元測試 100% 通過**。
+
+#### 文件與審計校正 (Docs & Audit Reconciliation)
+- **📒 校正 `2026-12-27` 週報審計數據 (`docs/STRATEGY_IMPROVEMENTS.md`)**：
+  - 核對 `modules/quant_firm.db` (`trade_logs`) 真實成交紀錄後，修正週報腳本 naive FIFO 因跨合約換月庫存錯配導致之 **`$822.93`** 偏差（原誤報 61 筆 / `-$1,941.01` / 虛假 `MCL -$743.16`），校正回 IBKR 官方 `realizedPNL` 口徑（`2026-12-21 ~ 2026-12-27` 共 70 筆成交 / 26 筆獨立平倉單、勝率 `38.5%`、真實淨損益 **`-$1,118.08`**、真實 `PF 0.50`、手續費 `$147.30`；`TLT +$176.50`、`/MCL +$31.40`、`/MGC -$384.28`、`/M2K -$941.70`，全數發生於 `12/25 20:04` `v1.26.0` 上線前）。
+  - 補記兩項實證檢出之待辦技術債：`daily_report_dispatcher.py` 改用 IBKR 官方平倉單歸併口徑，以及補上 NYSE/CME 國定假日休市濾網（實證 `12/25` 聖誕假日排隊單延至 `12/28 07:10` 成交後止損 `-$264.10`）。
+
+---
+
 ## [1.26.0] - 2026-12-25
 
 ### 🎄 聖誕休市三合一實盤升級：平倉 45 分鐘冷卻鎖、高原驗證差異化停損、美東冬/夏令自動對齊與 EIA 保護窗

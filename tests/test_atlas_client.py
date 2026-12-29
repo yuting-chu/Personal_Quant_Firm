@@ -1330,6 +1330,671 @@ class TestAtlasResearchClient(unittest.TestCase):
             self.assertEqual(real_by_sym["3037"]["resolution_status"], "MAPPED")
             self.assertEqual(real_by_sym["3037"]["node_id"], "COMP_UNIMICRON")
 
+    def test_fetch_capex_pulse_readonly_http_sqlite_dedup_and_legacy_db(self):
+        """Phase 9 驗證：fetch_capex_pulse_readonly 涵蓋 HTTP Live、舊版 Schema 降級、005930.KS 去重與本機 atlas.db。"""
+        # 1. HTTP Live 模式
+        def fake_capex_http(base_url, path, method="GET", payload=None, timeout=2.5):
+            if path == "/api/v1/capex/pulse" and method == "GET":
+                return {
+                    "status": "success",
+                    "summary": {
+                        "as_of_date": "2026-12-28",
+                        "total_unique_tickers_with_capex": 93,
+                        "methodology_note": "季度 GAAP CapEx 測試說明（005930.KS 去重）",
+                    },
+                    "data": {
+                        "cohorts": [
+                            {
+                                "cohort_id": "HYPERSCALERS_CSP",
+                                "title_zh": "四大北美超大規模雲端商 (Hyperscalers CSP)",
+                                "member_count": 4,
+                                "dedup_note": "4 家獨立母公司",
+                                "latest_quarter_label": "2026Q3",
+                                "latest_quarter_total_capex_usd_bil": 201.92,
+                                "latest_quarter_covered_count": 4,
+                                "ttm_total_capex_usd_bil": 551.17,
+                                "ttm_covered_count": 4,
+                                "weighted_yoy_pct": 107.59,
+                                "yoy_covered_count": 4,
+                                "weighted_capex_intensity_pct": 41.61,
+                                "cohort_pulse_regime": "SURGING_EXPANSION",
+                                "members": [
+                                    {
+                                        "node_id": "COMP_MICROSOFT",
+                                        "name_zh": "微軟 (Microsoft)",
+                                        "ticker": "MSFT",
+                                        "latest_quarter_label": "2026Q3",
+                                        "capex_latest_usd_bil": 60.0,
+                                        "ttm_capex_usd_bil": 180.0,
+                                        "capex_yoy_pct": 95.0,
+                                        "capex_intensity_pct": 38.0,
+                                        "capex_pulse_regime": "SURGING_EXPANSION",
+                                    }
+                                ],
+                            },
+                            {
+                                "cohort_id": "FAB_MEMORY_CAPEX_ANCHORS",
+                                "title_zh": "五大先進晶圓代工與記憶體資本支出錨點 (Fab & Memory Anchors)",
+                                "member_count": 5,
+                                "dedup_note": "005930.KS 單一計入",
+                                "latest_quarter_label": "2026Q3",
+                                "latest_quarter_total_capex_usd_bil": 59.07,
+                                "latest_quarter_covered_count": 5,
+                                "ttm_total_capex_usd_bil": 182.82,
+                                "ttm_covered_count": 5,
+                                "weighted_yoy_pct": 97.88,
+                                "yoy_covered_count": 5,
+                                "weighted_capex_intensity_pct": 17.37,
+                                "cohort_pulse_regime": "SURGING_EXPANSION",
+                                "members": [
+                                    {
+                                        "node_id": "COMP_SAMSUNG_FOUNDRY",
+                                        "name_zh": "三星晶圓代工 (Samsung Foundry)",
+                                        "ticker": "005930.KS",
+                                        "latest_quarter_label": "2026Q3",
+                                        "capex_latest_usd_bil": 12.5,
+                                        "ttm_capex_usd_bil": 42.0,
+                                        "capex_yoy_pct": 40.0,
+                                        "capex_intensity_pct": 18.0,
+                                        "capex_pulse_regime": "SURGING_EXPANSION",
+                                    }
+                                ],
+                            },
+                        ]
+                    },
+                }
+            return None
+
+        with patch("modules.atlas_client._http_json_request", side_effect=fake_capex_http):
+            res_live = atlas_client.fetch_capex_pulse_readonly(allow_sqlite_fallback=False)
+        self.assertTrue(res_live["available"])
+        self.assertEqual(res_live["source_mode"], "http_live")
+        self.assertAlmostEqual(res_live["hyperscalers_csp"]["latest_quarter_total_capex_usd_bil"], 201.92)
+        self.assertAlmostEqual(res_live["hyperscalers_csp"]["ttm_total_capex_usd_bil"], 551.17)
+        self.assertAlmostEqual(res_live["hyperscalers_csp"]["weighted_yoy_pct"], 107.59)
+        self.assertAlmostEqual(res_live["fab_memory_capex_anchors"]["latest_quarter_total_capex_usd_bil"], 59.07)
+        self.assertEqual(res_live["fab_memory_capex_anchors"]["cohort_pulse_regime"], "SURGING_EXPANSION")
+
+        # 2. 舊版 SQLite Schema（缺少 CapEx 欄位與 company_quarterly_history）必須優雅回傳 available=False，絕不崩潰
+        with patch("modules.atlas_client._http_json_request", return_value=None):
+            res_legacy = atlas_client.fetch_capex_pulse_readonly(
+                db_path=self.mock_db_path, allow_sqlite_fallback=True
+            )
+        self.assertFalse(res_legacy["available"])
+        self.assertEqual(res_legacy["source_mode"], "offline")
+
+        # 3. 合成 SQLite 驗證 005930.KS 去重（COMP_SAMSUNG_FOUNDRY 與 COMP_SAMSUNG_MEMORY 同代碼僅計一次）
+        capex_db_path = os.path.join(self._tmpdir.name, "atlas_capex.db")
+        conn = sqlite3.connect(capex_db_path)
+        conn.executescript(
+            """
+            CREATE TABLE companies (
+                company_id INTEGER PRIMARY KEY, node_id TEXT, ticker TEXT,
+                name_zh TEXT, headquarters_country TEXT, entity_scope TEXT, valuation_scope TEXT,
+                latest_quarter_end TEXT, capex_latest_usd_bil REAL, capex_yoy_pct REAL,
+                capex_pulse_regime TEXT, fetched_at TEXT
+            );
+            CREATE TABLE nodes (
+                node_id TEXT PRIMARY KEY, name_zh TEXT, layer_id INTEGER, company_id INTEGER
+            );
+            CREATE TABLE company_quarterly_history (
+                node_id TEXT, period_end TEXT, fiscal_quarter_label TEXT, currency TEXT,
+                revenue_usd_bil REAL, capex_usd_bil REAL, capex_intensity_pct REAL, capex_yoy_pct REAL
+            );
+            """
+        )
+        conn.executemany(
+            "INSERT INTO companies VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+            [
+                (1, "COMP_MICROSOFT", "MSFT", "微軟", "US", "CONSOLIDATED", "STANDALONE_EQUITY", "2026-09-30", 20.0, 100.0, "SURGING_EXPANSION", "2026-12-28T00:00:00Z"),
+                (2, "COMP_TSMC", "2330.TW", "台積電", "TW", "CONSOLIDATED", "STANDALONE_EQUITY", "2026-09-30", 10.0, 25.0, "SURGING_EXPANSION", "2026-12-28T00:00:00Z"),
+                (3, "COMP_SAMSUNG_FOUNDRY", "005930.KS", "三星代工", "KR", "BUSINESS_UNIT", "PARENT_EQUITY", "2026-09-30", 12.0, 50.0, "SURGING_EXPANSION", "2026-12-28T00:00:00Z"),
+                (4, "COMP_SAMSUNG_MEMORY", "005930.KS", "三星記憶體", "KR", "BUSINESS_UNIT", "PARENT_EQUITY", "2026-09-30", 12.0, 50.0, "SURGING_EXPANSION", "2026-12-28T00:00:00Z"),
+            ],
+        )
+        conn.executemany(
+            "INSERT INTO nodes VALUES (?,?,?,?)",
+            [
+                ("COMP_MICROSOFT", "微軟", 8, 1),
+                ("COMP_TSMC", "台積電", 4, 2),
+                ("COMP_SAMSUNG_FOUNDRY", "三星代工", 4, 3),
+                ("COMP_SAMSUNG_MEMORY", "三星記憶體", 5, 4),
+            ],
+        )
+        q_seed = [
+            # MSFT 5 quarters (continuous 4Q TTM = 20+18+16+14=68; YoY = (20-10)/10 = +100%)
+            ("COMP_MICROSOFT", "2025-09-30", "2025Q3", "USD", 60.0, 10.0, 16.67, None),
+            ("COMP_MICROSOFT", "2025-12-31", "2025Q4", "USD", 62.0, 14.0, 22.58, None),
+            ("COMP_MICROSOFT", "2026-03-31", "2026Q1", "USD", 64.0, 16.0, 25.00, None),
+            ("COMP_MICROSOFT", "2026-06-30", "2026Q2", "USD", 66.0, 18.0, 27.27, None),
+            ("COMP_MICROSOFT", "2026-09-30", "2026Q3", "USD", 80.0, 20.0, 25.00, 100.0),
+            # TSMC 5 quarters (4Q TTM = 10+9+8+7=34; YoY prior=8)
+            ("COMP_TSMC", "2025-09-30", "2025Q3", "TWD", 25.0, 8.0, 32.0, None),
+            ("COMP_TSMC", "2025-12-31", "2025Q4", "TWD", 26.0, 7.0, 26.9, None),
+            ("COMP_TSMC", "2026-03-31", "2026Q1", "TWD", 27.0, 8.0, 29.6, None),
+            ("COMP_TSMC", "2026-06-30", "2026Q2", "TWD", 28.0, 9.0, 32.1, None),
+            ("COMP_TSMC", "2026-09-30", "2026Q3", "TWD", 30.0, 10.0, 33.3, 25.0),
+            # Samsung Foundry & Memory (same 005930.KS: latest=12, 4Q TTM=40, prior=8)
+            ("COMP_SAMSUNG_FOUNDRY", "2025-09-30", "2025Q3", "KRW", 50.0, 8.0, 16.0, None),
+            ("COMP_SAMSUNG_FOUNDRY", "2025-12-31", "2025Q4", "KRW", 52.0, 9.0, 17.3, None),
+            ("COMP_SAMSUNG_FOUNDRY", "2026-03-31", "2026Q1", "KRW", 54.0, 9.0, 16.7, None),
+            ("COMP_SAMSUNG_FOUNDRY", "2026-06-30", "2026Q2", "KRW", 56.0, 10.0, 17.9, None),
+            ("COMP_SAMSUNG_FOUNDRY", "2026-09-30", "2026Q3", "KRW", 70.0, 12.0, 17.1, 50.0),
+            ("COMP_SAMSUNG_MEMORY", "2025-09-30", "2025Q3", "KRW", 50.0, 8.0, 16.0, None),
+            ("COMP_SAMSUNG_MEMORY", "2025-12-31", "2025Q4", "KRW", 52.0, 9.0, 17.3, None),
+            ("COMP_SAMSUNG_MEMORY", "2026-03-31", "2026Q1", "KRW", 54.0, 9.0, 16.7, None),
+            ("COMP_SAMSUNG_MEMORY", "2026-06-30", "2026Q2", "KRW", 56.0, 10.0, 17.9, None),
+            ("COMP_SAMSUNG_MEMORY", "2026-09-30", "2026Q3", "KRW", 70.0, 12.0, 17.1, 50.0),
+        ]
+        conn.executemany("INSERT INTO company_quarterly_history VALUES (?,?,?,?,?,?,?,?)", q_seed)
+        conn.commit()
+        conn.close()
+
+        with patch("modules.atlas_client._http_json_request", return_value=None):
+            res_syn = atlas_client.fetch_capex_pulse_readonly(
+                db_path=capex_db_path, allow_sqlite_fallback=True
+            )
+        self.assertTrue(res_syn["available"])
+        self.assertEqual(res_syn["source_mode"], "sqlite_readonly_fallback")
+        fab_syn = res_syn["fab_memory_capex_anchors"]
+        # 嚴格去重：僅含 COMP_TSMC + COMP_SAMSUNG_FOUNDRY（不可重複計入 COMP_SAMSUNG_MEMORY）
+        self.assertEqual(fab_syn["member_count"], 2)
+        fab_member_ids = {m["node_id"] for m in fab_syn["members"]}
+        self.assertEqual(fab_member_ids, {"COMP_TSMC", "COMP_SAMSUNG_FOUNDRY"})
+        self.assertAlmostEqual(fab_syn["latest_quarter_total_capex_usd_bil"], 22.0, places=2)  # 10 + 12，絕非 34
+        self.assertAlmostEqual(fab_syn["ttm_total_capex_usd_bil"], 74.0, places=2)  # 34 + 40
+        self.assertAlmostEqual(fab_syn["weighted_yoy_pct"], 37.5, places=2)  # (22 - 16) / 16 = 37.5%
+        self.assertAlmostEqual(fab_syn["weighted_capex_intensity_pct"], 22.0, places=2)  # 22 / (30 + 70)
+
+        # 4. 本機真實 atlas.db 唯讀驗證（驗證 005930.KS 去重與 4/5 成員完整覆蓋）
+        if os.path.isfile(atlas_client.DEFAULT_ATLAS_DB_PATH):
+            with patch("modules.atlas_client._http_json_request", return_value=None):
+                res_real = atlas_client.fetch_capex_pulse_readonly(
+                    db_path=atlas_client.DEFAULT_ATLAS_DB_PATH, allow_sqlite_fallback=True
+                )
+            self.assertTrue(res_real["available"])
+            self.assertEqual(res_real["source_mode"], "sqlite_readonly_fallback")
+            csp_real = res_real["hyperscalers_csp"]
+            fab_real = res_real["fab_memory_capex_anchors"]
+            self.assertEqual(csp_real["member_count"], 4)
+            self.assertGreater(csp_real["latest_quarter_total_capex_usd_bil"], 50.0)
+            self.assertGreater(csp_real["ttm_total_capex_usd_bil"], 200.0)
+            self.assertEqual(fab_real["member_count"], 5)
+            fab_real_ids = [m["node_id"] for m in fab_real["members"]]
+            self.assertIn("COMP_SAMSUNG_FOUNDRY", fab_real_ids)
+            self.assertNotIn("COMP_SAMSUNG_MEMORY", fab_real_ids)
+            fab_real_tickers = [m["ticker"] for m in fab_real["members"]]
+            self.assertEqual(fab_real_tickers.count("005930.KS"), 1)
+
+    def test_fetch_lead_lag_highlights_readonly_http_sqlite_and_legacy_db(self):
+        """Phase 8 驗證：fetch_lead_lag_highlights_readonly 涵蓋 HTTP Live、舊版無表降級與本機 atlas.db。"""
+        def fake_ll_http(base_url, path, method="GET", payload=None, timeout=2.5):
+            if path == "/api/v1/econometrics/lead-lag" and method == "GET":
+                return {
+                    "status": "success",
+                    "summary": {
+                        "tested_edges_count": 100,
+                        "unique_tested_ticker_pairs": 95,
+                        "fdr_significant_count": 14,
+                        "unique_fdr_significant_pairs": 13,
+                        "fdr_significant_rate_pct": 14.0,
+                        "signal_counts": {
+                            "UPSTREAM_LEADS": 8,
+                            "DOWNSTREAM_LEADS": 4,
+                            "BIDIRECTIONAL": 2,
+                            "SYNCHRONOUS_EFFICIENT": 86,
+                            "INSUFFICIENT_PRICE_HISTORY": 5,
+                        },
+                        "half_sample_consistent_significant_count": 10,
+                        "adf_stationary_edge_rate_pct": 100.0,
+                        "as_of_date": "2026-12-25",
+                    },
+                    "data": [
+                        {
+                            "edge_id": 10,
+                            "source_node_id": "COMP_BESI",
+                            "target_node_id": "COMP_SK_HYNIX",
+                            "source_name_zh": "貝思半導體 (BESI)",
+                            "target_name_zh": "SK海力士 (SK Hynix)",
+                            "source_ticker": "BESI.AS",
+                            "target_ticker": "000660.KS",
+                            "signal_type": "UPSTREAM_LEADS",
+                            "exclusion_reason": None,
+                            "forward_fdr_qvalue": 0.0005,
+                            "reverse_fdr_qvalue": 0.65,
+                            "forward_best_lag_weeks": 4,
+                            "forward_cum_beta": 0.59,
+                            "forward_half_sample_consistent": True,
+                            "reverse_half_sample_consistent": False,
+                            "divergence_zscore_4w": 1.1,
+                            "divergence_zscore_12w": 1.5,
+                            "divergence_spread_4w_pct": 6.0,
+                            "divergence_spread_12w_pct": 12.0,
+                            "divergence_status": "ALIGNED",
+                            "is_cross_border": True,
+                            "both_standalone": True,
+                            "min_qvalue": 0.0005,
+                            "max_abs_zscore": 1.5,
+                        },
+                        {
+                            "edge_id": 11,
+                            "source_node_id": "COMP_A",
+                            "target_node_id": "COMP_B",
+                            "source_name_zh": "不一致領先廠",
+                            "target_name_zh": "測試客戶",
+                            "source_ticker": "AAA",
+                            "target_ticker": "BBB",
+                            "signal_type": "UPSTREAM_LEADS",
+                            "exclusion_reason": None,
+                            "forward_fdr_qvalue": 0.0001,
+                            "reverse_fdr_qvalue": 0.90,
+                            "forward_best_lag_weeks": 1,
+                            "forward_cum_beta": 0.40,
+                            "forward_half_sample_consistent": False,  # 不一致，不可進入 top_consistent_leads
+                            "reverse_half_sample_consistent": False,
+                            "divergence_zscore_4w": 0.5,
+                            "divergence_zscore_12w": 0.3,
+                            "divergence_status": "ALIGNED",
+                            "min_qvalue": 0.0001,
+                            "max_abs_zscore": 0.5,
+                        },
+                        {
+                            "edge_id": 12,
+                            "source_node_id": "COMP_IBIDEN",
+                            "target_node_id": "COMP_INTEL",
+                            "source_name_zh": "揖斐電 (Ibiden)",
+                            "target_name_zh": "英特爾 (Intel)",
+                            "source_ticker": "4062.T",
+                            "target_ticker": "INTC",
+                            "signal_type": "DOWNSTREAM_LEADS",
+                            "exclusion_reason": None,
+                            "forward_fdr_qvalue": 0.50,
+                            "reverse_fdr_qvalue": 0.0028,
+                            "reverse_best_lag_weeks": 1,
+                            "reverse_cum_beta": 0.43,
+                            "forward_half_sample_consistent": False,
+                            "reverse_half_sample_consistent": True,
+                            "divergence_zscore_4w": -2.4,
+                            "divergence_zscore_12w": -3.1,
+                            "divergence_spread_4w_pct": -14.2,
+                            "divergence_spread_12w_pct": -31.5,
+                            "divergence_status": "DOWNSTREAM_OUTPERFORMING",
+                            "is_cross_border": True,
+                            "both_standalone": True,
+                            "min_qvalue": 0.0028,
+                            "max_abs_zscore": 3.1,
+                        },
+                        {
+                            "edge_id": 13,
+                            "source_node_id": "COMP_AJINOMOTO",
+                            "target_node_id": "COMP_NAN_YA_PCB",
+                            "source_name_zh": "味之素 (Ajinomoto)",
+                            "target_name_zh": "南亞電路板 (Nan Ya PCB)",
+                            "source_ticker": "2802.T",
+                            "target_ticker": "8046.TW",
+                            "signal_type": "SYNCHRONOUS_EFFICIENT",
+                            "exclusion_reason": None,
+                            "forward_fdr_qvalue": 0.45,
+                            "reverse_fdr_qvalue": 0.62,
+                            "divergence_zscore_4w": 3.18,
+                            "divergence_zscore_12w": 6.28,
+                            "divergence_spread_4w_pct": 28.4,
+                            "divergence_spread_12w_pct": 75.01,
+                            "divergence_status": "UPSTREAM_OUTPERFORMING",
+                            "is_cross_border": True,
+                            "both_standalone": False,
+                            "min_qvalue": 0.45,
+                            "max_abs_zscore": 6.28,
+                        },
+                        {
+                            "edge_id": 14,
+                            "source_node_id": "COMP_BIDIR_BAD",
+                            "target_node_id": "COMP_TARGET",
+                            "source_name_zh": "半一致雙向廠",
+                            "target_name_zh": "雙向客戶",
+                            "source_ticker": "BDR",
+                            "target_ticker": "TGT",
+                            "signal_type": "BIDIRECTIONAL",
+                            "exclusion_reason": None,
+                            "forward_fdr_qvalue": 0.001,
+                            "reverse_fdr_qvalue": 0.002,
+                            "forward_half_sample_consistent": True,
+                            "reverse_half_sample_consistent": False,  # BIDIRECTIONAL 須雙向一致
+                            "divergence_zscore_4w": 0.2,
+                            "divergence_zscore_12w": 0.1,
+                            "divergence_status": "ALIGNED",
+                            "min_qvalue": 0.001,
+                            "max_abs_zscore": 0.2,
+                        },
+                    ],
+                }
+            return None
+
+        # 1. HTTP Live 驗證
+        with patch("modules.atlas_client._http_json_request", side_effect=fake_ll_http):
+            res_live = atlas_client.fetch_lead_lag_highlights_readonly(allow_sqlite_fallback=False)
+        self.assertTrue(res_live["available"])
+        self.assertEqual(res_live["source_mode"], "http_live")
+        self.assertAlmostEqual(res_live["summary"]["synchronous_rate_pct"], 86.0, places=2)
+        self.assertAlmostEqual(res_live["summary"]["fdr_significant_rate_pct"], 14.0, places=2)
+        self.assertAlmostEqual(res_live["summary"]["unique_fdr_significant_rate_pct"], 13.68, places=2)
+        self.assertAlmostEqual(res_live["summary"]["adf_stationary_edge_rate_pct"], 100.0, places=2)
+        # 僅收錄前後半樣本一致之領先邊，並依 min_qvalue ASC 排序
+        self.assertEqual([x["edge_id"] for x in res_live["top_consistent_leads"]], [10, 12])
+        self.assertEqual(res_live["top_consistent_leads"][0]["best_lag_weeks"], 4)
+        self.assertEqual(res_live["top_consistent_leads"][1]["best_lag_weeks"], 1)
+        # 僅收錄 max(|z4|, |z12|) >= 2.0，依 max_abs_zscore DESC 排序
+        self.assertEqual([x["edge_id"] for x in res_live["top_strong_divergences"]], [13, 12])
+        self.assertIn("僅供實證研究與背離監測參考，非自動交易訊號", res_live["caveat"])
+
+        # 驗證 tab_industry 唯讀表格建構器
+        leads_df, div_df = tab_industry._build_lead_lag_tables(res_live)
+        self.assertEqual(len(leads_df), 2)
+        self.assertEqual(len(div_df), 2)
+        self.assertIn("最小 q 值", leads_df.columns)
+        self.assertIn("max|Z|", div_df.columns)
+
+        # 2. 舊版 SQLite（無 edge_lead_lag_stats 表）必須優雅回傳 available=False
+        with patch("modules.atlas_client._http_json_request", return_value=None):
+            res_legacy = atlas_client.fetch_lead_lag_highlights_readonly(
+                db_path=self.mock_db_path, allow_sqlite_fallback=True
+            )
+        self.assertFalse(res_legacy["available"])
+        self.assertEqual(res_legacy["source_mode"], "offline")
+
+        # 3. 本機真實 atlas.db 唯讀驗證
+        if os.path.isfile(atlas_client.DEFAULT_ATLAS_DB_PATH):
+            with patch("modules.atlas_client._http_json_request", return_value=None):
+                res_real = atlas_client.fetch_lead_lag_highlights_readonly(
+                    db_path=atlas_client.DEFAULT_ATLAS_DB_PATH, allow_sqlite_fallback=True
+                )
+            self.assertTrue(res_real["available"])
+            self.assertEqual(res_real["source_mode"], "sqlite_readonly_fallback")
+            s = res_real["summary"]
+            self.assertGreaterEqual(s["tested_edges_count"], 350)
+            self.assertGreaterEqual(s["unique_tested_ticker_pairs"], 350)
+            self.assertGreater(s["synchronous_rate_pct"], 70.0)
+            self.assertEqual(len(res_real["top_consistent_leads"]), 5)
+            q_vals = [x["min_qvalue"] for x in res_real["top_consistent_leads"]]
+            self.assertEqual(q_vals, sorted(q_vals))
+            self.assertEqual(len(res_real["top_strong_divergences"]), 5)
+            z_vals = [x["max_abs_zscore"] for x in res_real["top_strong_divergences"]]
+            self.assertTrue(all(z >= 2.0 for z in z_vals))
+            self.assertEqual(z_vals, sorted(z_vals, reverse=True))
+            self.assertIn("非自動交易訊號", res_real["caveat"])
+
+    def test_run_compound_shock_readonly_http_zero_write_and_offline(self):
+        """Phase 7 驗證：run_compound_shock_readonly 100% 鎖死 log_to_db=False、正交拆解、估值重評與離線降級。"""
+        # 1. 內建兩組預設情境參數與 100% ZERO-WRITE 驗證
+        self.assertEqual(
+            set(atlas_client.BUILTIN_COMPOUND_SHOCK_SCENARIOS.keys()),
+            {"taiwan_strait_blockade_plus_tariff", "jpy_carry_unwind_plus_jp_material_disruption"},
+        )
+        for key, preset in atlas_client.BUILTIN_COMPOUND_SHOCK_SCENARIOS.items():
+            pl = preset["payload"]
+            self.assertIs(pl.get("log_to_db"), False, f"{key} 必須設 log_to_db=False")
+            self.assertTrue(bool(str(pl.get("scenario_label") or "").strip()))
+            self.assertEqual(pl["quantity_leg"]["correlation_mode"], "common_factor")
+            self.assertEqual(pl["price_leg"]["pass_through_regime"], "pricing_power")
+
+        tw_pl = atlas_client.BUILTIN_COMPOUND_SHOCK_SCENARIOS["taiwan_strait_blockade_plus_tariff"]["payload"]
+        self.assertEqual(
+            [t["node_id"] for t in tw_pl["quantity_leg"]["triggers"]],
+            ["COMP_TSMC", "COMP_ASE_GROUP", "COMP_UMC"],
+        )
+        self.assertEqual(tw_pl["quantity_leg"]["duration_days"], 90)
+        self.assertEqual(tw_pl["price_leg"]["shock_mode"], "bilateral_tariff")
+        self.assertEqual(tw_pl["price_leg"]["origin_countries"], ["TW"])
+        self.assertEqual(tw_pl["price_leg"]["destination_countries"], ["US"])
+        self.assertAlmostEqual(tw_pl["price_leg"]["tariff_rate_pct"], 25.0)
+
+        jp_pl = atlas_client.BUILTIN_COMPOUND_SHOCK_SCENARIOS["jpy_carry_unwind_plus_jp_material_disruption"]["payload"]
+        self.assertEqual(len(jp_pl["quantity_leg"]["triggers"]), 7)
+        self.assertEqual(jp_pl["quantity_leg"]["duration_days"], 60)
+        self.assertEqual(jp_pl["price_leg"]["shock_mode"], "fx_appreciation")
+        self.assertEqual(jp_pl["price_leg"]["appreciating_currency_countries"], ["JP"])
+        self.assertAlmostEqual(jp_pl["price_leg"]["fx_appreciation_pct"], 15.0)
+        self.assertAlmostEqual(jp_pl["price_leg"]["fx_hedge_ratio"], 0.30)
+
+        captured_payloads = []
+
+        def fake_compound_http(base_url, path, method="GET", payload=None, timeout=2.5):
+            if path == "/api/v1/simulate/compound-shock" and method == "POST":
+                captured_payloads.append(dict(payload or {}))
+                return {
+                    "status": "success",
+                    "data": {
+                        "parameters": payload,
+                        "summary": {
+                            "affected_count": 42,
+                            "qty_affected_count": 40,
+                            "price_affected_count": 31,
+                            "dual_hit_count": 29,
+                            "qty_total_ebit_impact_bil": -28.852,
+                            "price_standalone_ebit_impact_bil": -15.024,
+                            "price_surviving_ebit_impact_bil": -14.375,
+                            "interaction_overlap_adjustment_bil": 0.649,
+                            "compound_total_ebit_impact_bil": -43.227,
+                            "max_margin_compression_bps": -497.9,
+                            "turned_negative_count": 1,
+                            "near_zero_earnings_count": 0,
+                            "methodology_note": "非重疊正交複合衝擊拆解測試備註",
+                        },
+                        "affected_nodes": [
+                            {
+                                "node_id": "COMP_APPLE_SILICON",
+                                "name_zh": "蘋果晶片部門 (內部)",
+                                "ticker": "AAPL",
+                                "layer_id": 6,
+                                "entity_scope": "INTERNAL_DIVISION",
+                                "qty_ebit_impact_bil": 0.0,
+                                "price_ebit_impact_surviving_bil": 0.0,
+                                "compound_ebit_impact_bil": 0.0,
+                                "gm_delta_bps": -120.0,
+                                "valuation_rerating": {"pe_status": "INTERNAL_DIVISION_ISOLATED"},
+                            },
+                            {
+                                "node_id": "COMP_APPLE",
+                                "name_zh": "蘋果公司 (Apple)",
+                                "ticker": "AAPL",
+                                "layer_id": 8,
+                                "entity_scope": "BUSINESS_UNIT",
+                                "qty_ebit_impact_bil": -4.744,
+                                "price_ebit_impact_surviving_bil": -8.196,
+                                "interaction_overlap_adjustment_bil": 0.481,
+                                "compound_ebit_impact_bil": -12.94,
+                                "gm_delta_bps": -399.5,
+                                "om_delta_bps": -345.3,
+                                "valuation_rerating": {
+                                    "pe_status": "VALID",
+                                    "pe_rerating_scope": "PARENT_CONSOLIDATED_DILUTED",
+                                    "base_pe": 32.5,
+                                    "implied_post_shock_pe": 35.4,
+                                    "pe_delta_x": 2.9,
+                                },
+                            },
+                            {
+                                "node_id": "COMP_NVIDIA",
+                                "name_zh": "輝達 (NVIDIA)",
+                                "ticker": "NVDA",
+                                "layer_id": 4,
+                                "entity_scope": "CONSOLIDATED",
+                                "qty_ebit_impact_bil": -10.138,
+                                "price_ebit_impact_surviving_bil": -0.35,
+                                "interaction_overlap_adjustment_bil": 0.019,
+                                "compound_ebit_impact_bil": -10.488,
+                                "gm_delta_bps": -63.3,
+                                "om_delta_bps": -56.8,
+                                "valuation_rerating": {
+                                    "pe_status": "TURNED_NEGATIVE_NM",
+                                    "pe_rerating_scope": "STANDALONE_PURE_PLAY",
+                                },
+                            },
+                        ],
+                    },
+                }
+            return None
+
+        # 2. HTTP Live（含自訂 dict 試圖傳 log_to_db=True 亦須強制覆寫為 False）
+        with patch("modules.atlas_client._http_json_request", side_effect=fake_compound_http):
+            res_tw = atlas_client.run_compound_shock_readonly("taiwan_strait_blockade_plus_tariff")
+            res_jp = atlas_client.run_compound_shock_readonly("jpy_carry_unwind_plus_jp_material_disruption")
+            res_custom = atlas_client.run_compound_shock_readonly(
+                {
+                    "quantity_leg": tw_pl["quantity_leg"],
+                    "price_leg": tw_pl["price_leg"],
+                    "log_to_db": True,
+                }
+            )
+
+        self.assertEqual(len(captured_payloads), 3)
+        for idx, sent in enumerate(captured_payloads):
+            self.assertIs(sent.get("log_to_db"), False, f"compound payload[{idx}] 必須強制 log_to_db=False")
+
+        self.assertTrue(res_tw["available"])
+        self.assertTrue(res_jp["available"])
+        self.assertTrue(res_custom["available"])
+        self.assertEqual(res_tw["source_mode"], "http_live")
+        self.assertAlmostEqual(res_tw["summary"]["qty_total_ebit_impact_bil"], -28.852)
+        self.assertAlmostEqual(res_tw["summary"]["price_surviving_ebit_impact_bil"], -14.375)
+        self.assertAlmostEqual(res_tw["summary"]["interaction_overlap_adjustment_bil"], 0.649)
+        self.assertAlmostEqual(res_tw["summary"]["compound_total_ebit_impact_bil"], -43.227)
+        self.assertAlmostEqual(res_tw["summary"]["max_margin_compression_bps"], -497.9)
+        self.assertEqual(res_tw["summary"]["turned_negative_count"], 1)
+
+        # INTERNAL_DIVISION 必須被過濾掉
+        self.assertEqual([n["node_id"] for n in res_tw["top_affected"]], ["COMP_APPLE", "COMP_NVIDIA"])
+        self.assertAlmostEqual(res_tw["top_affected"][0]["qty_ebit"], -4.744)
+        self.assertAlmostEqual(res_tw["top_affected"][0]["price_surviving_ebit"], -8.196)
+        self.assertAlmostEqual(res_tw["top_affected"][0]["compound_ebit"], -12.94)
+        self.assertEqual(res_tw["top_affected"][0]["valuation_rerating"]["pe_status"], "VALID")
+
+        # 驗證 tab_risk 複合衝擊表格列格式化器
+        comp_rows = tab_risk._build_compound_shock_table_rows(res_tw["top_affected"])
+        self.assertEqual(len(comp_rows), 2)
+        self.assertEqual(comp_rows[0]["基期 → 衝擊後隱含 P/E"], "32.5x → 35.4x (+2.9x)")
+        self.assertEqual(comp_rows[0]["估值口徑"], "母公司合併稀釋")
+        self.assertEqual(comp_rows[1]["基期 → 衝擊後隱含 P/E"], "轉虧 N/M")
+        self.assertAlmostEqual(comp_rows[0]["純量損 ($B)"], -4.744)
+        self.assertAlmostEqual(comp_rows[0]["剩餘價損 ($B)"], -8.196)
+        self.assertAlmostEqual(comp_rows[0]["複合 EBIT ($B)"], -12.94)
+
+        # 3. 離線與未知鍵值優雅降級
+        with patch("modules.atlas_client._http_json_request", return_value=None):
+            res_off = atlas_client.run_compound_shock_readonly("taiwan_strait_blockade_plus_tariff")
+        self.assertFalse(res_off["available"])
+        self.assertEqual(res_off["source_mode"], "offline")
+        self.assertEqual(res_off["top_affected"], [])
+
+        res_bad = atlas_client.run_compound_shock_readonly("unknown_compound_preset")
+        self.assertFalse(res_bad["available"])
+        self.assertEqual(res_bad["top_affected"], [])
+
+    def test_format_briefing_markdown_and_llm_prompt_with_capex_and_lead_lag_backward_compat(self):
+        """驗證 format_briefing_markdown 與 format_briefing_for_llm_prompt 向下相容性及 CapEx / Lead-Lag 注入。"""
+        with patch("modules.atlas_client._http_json_request", return_value=None):
+            briefing = atlas_client.fetch_supply_chain_briefing(
+                db_path=self.mock_db_path, allow_sqlite_fallback=True
+            )
+
+        # 1. 未傳可選參數：100% 向下相容（不出現 CapEx / Lead-Lag 與鐵律 #5）
+        md_plain = atlas_client.format_briefing_markdown(briefing)
+        self.assertNotIn("AI 算力 CapEx 脈衝", md_plain)
+        self.assertNotIn("實證股價 Lead-Lag", md_plain)
+        prompt_plain = atlas_client.format_briefing_for_llm_prompt(briefing)
+        self.assertNotIn("5. 若快照包含", prompt_plain)
+
+        # 2. 傳入 capex_pulse 與 lead_lag_highlights：附加精煉摘要與「非交易訊號」反幻覺鐵律
+        sample_capex = {
+            "available": True,
+            "source_mode": "http_live",
+            "hyperscalers_csp": {
+                "latest_quarter_label": "2026Q3",
+                "latest_quarter_total_capex_usd_bil": 201.92,
+                "ttm_total_capex_usd_bil": 551.17,
+                "weighted_yoy_pct": 107.59,
+                "weighted_capex_intensity_pct": 41.61,
+                "cohort_pulse_regime": "SURGING_EXPANSION",
+                "cohort_pulse_regime_zh": "高速擴張 (≥+25%)",
+            },
+            "fab_memory_capex_anchors": {
+                "latest_quarter_label": "2026Q3",
+                "latest_quarter_total_capex_usd_bil": 59.07,
+                "ttm_total_capex_usd_bil": 182.82,
+                "weighted_yoy_pct": 97.88,
+                "weighted_capex_intensity_pct": 17.37,
+                "cohort_pulse_regime": "SURGING_EXPANSION",
+                "cohort_pulse_regime_zh": "高速擴張 (≥+25%)",
+            },
+        }
+        sample_ll = {
+            "available": True,
+            "source_mode": "http_live",
+            "summary": {
+                "tested_edges_count": 371,
+                "unique_tested_ticker_pairs": 367,
+                "fdr_significant_count": 52,
+                "unique_fdr_significant_pairs": 50,
+                "fdr_significant_rate_pct": 14.02,
+                "unique_fdr_significant_rate_pct": 13.62,
+                "synchronous_rate_pct": 85.98,
+                "adf_stationary_edge_rate_pct": 100.0,
+                "as_of_date": "2026-12-25",
+            },
+            "top_consistent_leads": [
+                {
+                    "source_name_zh": "貝思半導體 (BESI)",
+                    "source_ticker": "BESI.AS",
+                    "target_name_zh": "SK海力士 (SK Hynix)",
+                    "target_ticker": "000660.KS",
+                    "signal_type": "UPSTREAM_LEADS",
+                    "signal_type_zh": "上游領先",
+                    "min_qvalue": 0.0005,
+                    "best_lag_weeks": 4,
+                    "cum_beta": 0.59,
+                }
+            ],
+            "top_strong_divergences": [
+                {
+                    "source_name_zh": "味之素 (Ajinomoto)",
+                    "source_ticker": "2802.T",
+                    "target_name_zh": "南亞電路板 (Nan Ya PCB)",
+                    "target_ticker": "8046.TW",
+                    "divergence_status": "UPSTREAM_OUTPERFORMING",
+                    "divergence_status_zh": "上游顯著領漲",
+                    "max_abs_zscore": 6.28,
+                }
+            ],
+            "caveat": atlas_client.LEAD_LAG_RESEARCH_CAVEAT,
+        }
+
+        md_rich = atlas_client.format_briefing_markdown(
+            briefing,
+            capex_pulse=sample_capex,
+            lead_lag_highlights=sample_ll,
+        )
+        self.assertIn("AI 算力 CapEx 脈衝", md_rich)
+        self.assertIn("$201.92B", md_rich)
+        self.assertIn("+107.6%", md_rich)
+        self.assertIn("$551.17B", md_rich)
+        self.assertIn("005930.KS", md_rich)
+        self.assertIn("$59.07B", md_rich)
+        self.assertIn("86.0%", md_rich)
+        self.assertIn("13.6%", md_rich)
+        self.assertIn("貝思半導體 (BESI)", md_rich)
+        self.assertIn("味之素 (Ajinomoto)", md_rich)
+        self.assertIn("max|Z|=6.28", md_rich)
+        self.assertIn("非自動交易訊號", md_rich)
+
+        prompt_rich = atlas_client.format_briefing_for_llm_prompt(
+            briefing,
+            capex_pulse=sample_capex,
+            lead_lag_highlights=sample_ll,
+        )
+        self.assertIn("5. 若快照包含", prompt_rich)
+        self.assertIn("005930.KS", prompt_rich)
+        self.assertIn("絕非自動交易訊號", prompt_rich)
+
 
 if __name__ == "__main__":
     unittest.main()

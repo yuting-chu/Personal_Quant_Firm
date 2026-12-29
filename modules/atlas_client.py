@@ -20,14 +20,16 @@ Personal Quant Firm | Tech Supply Chain Atlas 唯讀投研轉接器 (Read-Only A
      `CYCLICAL_PEAK_TRAP`（景氣高點低本益比陷阱）與跨週期營益率對照。
 """
 
+from datetime import datetime
 import http.client
 import json
 import logging
+import math
 import os
 import re
 import sqlite3
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple, Union
 from urllib import error as url_error
 from urllib import parse as url_parse
 from urllib import request as url_request
@@ -211,6 +213,179 @@ _PHASE6_OPTIONAL_COLUMNS: Tuple[str, ...] = (
     "cycle_signal_note",
 )
 
+# Phase 7 內建唯讀非重疊複合「量 × 價」衝擊預設情境（對應 POST /api/v1/simulate/compound-shock，100% ZERO-WRITE）
+BUILTIN_COMPOUND_SHOCK_SCENARIOS: Dict[str, Dict[str, Any]] = {
+    "taiwan_strait_blockade_plus_tariff": {
+        "title_zh": "複合危機：台海受阻 30%/90d ＋ 美對台 25% 關稅（量×價正交拆解）",
+        "payload": {
+            "quantity_leg": {
+                "triggers": [
+                    {"node_id": "COMP_TSMC", "shock_magnitude_pct": 30.0},
+                    {"node_id": "COMP_ASE_GROUP", "shock_magnitude_pct": 30.0},
+                    {"node_id": "COMP_UMC", "shock_magnitude_pct": 30.0},
+                ],
+                "blocked_edges": [],
+                "duration_days": 90,
+                "correlation_mode": "common_factor",
+            },
+            "price_leg": {
+                "shock_mode": "bilateral_tariff",
+                "node_price_shocks": [],
+                "origin_countries": ["TW"],
+                "destination_countries": ["US"],
+                "tariff_rate_pct": 25.0,
+                "layer_filter": None,
+                "appreciating_currency_countries": [],
+                "fx_appreciation_pct": None,
+                "fx_hedge_ratio": 0.30,
+                "exporter_local_cost_ratio": 0.70,
+                "pass_through_regime": "pricing_power",
+            },
+            "margin_basis": "ttm",
+            "max_depth": 5,
+            "scenario_label": "台海封鎖減產 (30%/90d) × 美對台 25% 關稅",
+            "log_to_db": False,
+        },
+    },
+    "jpy_carry_unwind_plus_jp_material_disruption": {
+        "title_zh": "複合危機：日圓急升 15% ＋ 日本關鍵材料 20%/60d 瓶頸（量×價正交拆解）",
+        "payload": {
+            "quantity_leg": {
+                "triggers": [
+                    {"node_id": "COMP_SHIN_ETSU", "shock_magnitude_pct": 20.0},
+                    {"node_id": "COMP_SUMCO", "shock_magnitude_pct": 20.0},
+                    {"node_id": "COMP_HOYA", "shock_magnitude_pct": 20.0},
+                    {"node_id": "COMP_TOK", "shock_magnitude_pct": 20.0},
+                    {"node_id": "COMP_AJINOMOTO", "shock_magnitude_pct": 20.0},
+                    {"node_id": "COMP_TOKYO_ELECTRON", "shock_magnitude_pct": 20.0},
+                    {"node_id": "COMP_DISCO", "shock_magnitude_pct": 20.0},
+                ],
+                "blocked_edges": [],
+                "duration_days": 60,
+                "correlation_mode": "common_factor",
+            },
+            "price_leg": {
+                "shock_mode": "fx_appreciation",
+                "node_price_shocks": [],
+                "origin_countries": [],
+                "destination_countries": [],
+                "tariff_rate_pct": None,
+                "layer_filter": None,
+                "appreciating_currency_countries": ["JP"],
+                "fx_appreciation_pct": 15.0,
+                "fx_hedge_ratio": 0.30,
+                "exporter_local_cost_ratio": 0.70,
+                "pass_through_regime": "pricing_power",
+            },
+            "margin_basis": "ttm",
+            "max_depth": 5,
+            "scenario_label": "日圓急升 +15% × 日本材料與設備減產 (20%/60d)",
+            "log_to_db": False,
+        },
+    },
+}
+
+# Phase 9 季度 GAAP CapEx 脈衝群組規格（與 Atlas /api/v1/capex/pulse 嚴格 1:1 對齊，含 005930.KS 去重）
+CAPEX_PULSE_REGIME_ZH: Dict[str, str] = {
+    "SURGING_EXPANSION": "高速擴張 (≥+25%)",
+    "STEADY_GROWTH": "穩健成長 (+5%~+25%)",
+    "PLATEAUING": "高檔盤整 (-5%~+5%)",
+    "CONTRACTING": "資本收縮 (≤-5%)",
+    "INSUFFICIENT_CAPEX_DATA": "無季報 CapEx 資料",
+}
+
+_CAPEX_COHORT_SPECS: Tuple[Dict[str, Any], ...] = (
+    {
+        "cohort_id": "HYPERSCALERS_CSP",
+        "title_zh": "四大北美超大規模雲端商 (Hyperscalers CSP)",
+        "candidate_node_ids": (
+            "COMP_MICROSOFT",
+            "COMP_AMAZON",
+            "COMP_GOOGLE",
+            "COMP_META",
+        ),
+        "dedup_note": "4 家獨立上市母公司代號 (MSFT / AMZN / GOOGL / META) 嚴格一對一去重",
+    },
+    {
+        "cohort_id": "FAB_MEMORY_CAPEX_ANCHORS",
+        "title_zh": "五大先進晶圓代工與記憶體資本支出錨點 (Fab & Memory Anchors)",
+        "candidate_node_ids": (
+            "COMP_TSMC",
+            "COMP_SAMSUNG_FOUNDRY",
+            "COMP_SAMSUNG_MEMORY",
+            "COMP_INTEL",
+            "COMP_SK_HYNIX",
+            "COMP_MICRON",
+        ),
+        "dedup_note": "嚴格依唯一母公司代號 (ticker) 去重：005930.KS 僅以 COMP_SAMSUNG_FOUNDRY 計入一次",
+    },
+)
+
+_CAPEX_REQUIRED_COMPANY_COLS: Tuple[str, ...] = (
+    "latest_quarter_end",
+    "capex_latest_usd_bil",
+    "capex_yoy_pct",
+    "capex_pulse_regime",
+)
+
+_CAPEX_REQUIRED_QUARTERLY_COLS: Tuple[str, ...] = (
+    "node_id",
+    "period_end",
+    "fiscal_quarter_label",
+    "currency",
+    "revenue_usd_bil",
+    "capex_usd_bil",
+    "capex_intensity_pct",
+    "capex_yoy_pct",
+)
+
+# Phase 8 實證股價 Lead-Lag 與殘差背離標籤（僅供研究監測，非交易訊號）
+LEAD_LAG_SIGNAL_ZH: Dict[str, str] = {
+    "UPSTREAM_LEADS": "上游領先",
+    "DOWNSTREAM_LEADS": "下游領先",
+    "BIDIRECTIONAL": "雙向領先",
+    "SYNCHRONOUS_EFFICIENT": "有效市場同步",
+    "INSUFFICIENT_PRICE_HISTORY": "樣本不足",
+}
+
+DIVERGENCE_STATUS_ZH: Dict[str, str] = {
+    "UPSTREAM_OUTPERFORMING": "上游顯著領漲",
+    "DOWNSTREAM_OUTPERFORMING": "下游顯著領漲",
+    "ALIGNED": "殘差對齊",
+    "UNAVAILABLE": "無資料",
+}
+
+LEAD_LAG_RESEARCH_CAVEAT: str = (
+    "僅供實證研究與背離監測參考，非自動交易訊號或投資建議（3Y 週頻 W-FRI、SPY+SOXX+AR(1) 控制、"
+    "Newey-West HAC、唯一代碼對 BH-FDR q<0.10；跨時區 lag-1 具收盤時差效應）。"
+)
+
+_LEAD_LAG_REQUIRED_COLS: Tuple[str, ...] = (
+    "edge_id",
+    "source_node_id",
+    "target_node_id",
+    "source_ticker",
+    "target_ticker",
+    "signal_type",
+    "exclusion_reason",
+    "source_adf_stationary",
+    "target_adf_stationary",
+    "forward_fdr_qvalue",
+    "reverse_fdr_qvalue",
+    "forward_best_lag_weeks",
+    "reverse_best_lag_weeks",
+    "forward_cum_beta",
+    "reverse_cum_beta",
+    "forward_half_sample_consistent",
+    "reverse_half_sample_consistent",
+    "divergence_spread_4w_pct",
+    "divergence_zscore_4w",
+    "divergence_spread_12w_pct",
+    "divergence_zscore_12w",
+    "divergence_status",
+    "as_of_date",
+)
+
 
 def _normalize_cycle_phase_counts(raw: Optional[Dict[str, Any]]) -> Dict[str, int]:
     """確保 7 大動態景氣週期階段計數鍵值齊全且為整數。"""
@@ -355,11 +530,11 @@ def _build_cycle_scatter_points_from_radar(radar_rows: Sequence[Dict[str, Any]])
 
 
 def _safe_float(val: Any) -> Optional[float]:
-    if val is None or val == "":
+    if val is None or val == "" or isinstance(val, bool):
         return None
     try:
         f = float(val)
-        return f if (f == f and abs(f) != float("inf")) else None
+        return f if math.isfinite(f) else None
     except (TypeError, ValueError):
         return None
 
@@ -2024,6 +2199,984 @@ def run_price_shock_readonly(
     }
 
 
+def _parse_iso_date_safe(raw: Any) -> Optional[datetime]:
+    if not raw:
+        return None
+    try:
+        return datetime.strptime(str(raw)[:10], "%Y-%m-%d")
+    except ValueError:
+        return None
+
+
+def _classify_capex_regime_code(growth_pct: Optional[float]) -> str:
+    val = _safe_float(growth_pct)
+    if val is None:
+        return "INSUFFICIENT_CAPEX_DATA"
+    if val >= 25.0:
+        return "SURGING_EXPANSION"
+    if val >= 5.0:
+        return "STEADY_GROWTH"
+    if val > -5.0:
+        return "PLATEAUING"
+    return "CONTRACTING"
+
+
+def _compute_strict_4q_ttm_capex(q_rows_desc: Sequence[Dict[str, Any]]) -> Optional[float]:
+    """嚴格計算連續 4 季（首尾 240~335 天、相鄰 55~125 天）GAAP TTM CapEx ($B)，與 Atlas 1:1 一致。"""
+    dated: List[Tuple[datetime, float]] = []
+    for qr in q_rows_desc:
+        cap_f = _safe_float(qr.get("capex_usd_bil"))
+        if cap_f is None or cap_f < 0.0:
+            continue
+        dt = _parse_iso_date_safe(qr.get("period_end"))
+        if dt is not None:
+            dated.append((dt, cap_f))
+
+    if len(dated) < 4:
+        return None
+
+    for start in range(len(dated) - 3):
+        window = dated[start : start + 4]
+        span_days = (window[0][0] - window[3][0]).days
+        if 240 <= span_days <= 335:
+            gaps_ok = all(55 <= (window[i][0] - window[i + 1][0]).days <= 125 for i in range(3))
+            if gaps_ok:
+                return round(sum(w[1] for w in window), 4)
+    return None
+
+
+def _find_matched_yoy_capex_pair(
+    latest_q: Optional[Dict[str, Any]],
+    q_rows_desc: Sequence[Dict[str, Any]],
+) -> Tuple[Optional[float], Optional[float]]:
+    """尋找與最新季嚴格對齊去年同期 (335~395 天且同幣別) 之 (當季 CapEx $B, 去年同期 CapEx $B)。"""
+    if not latest_q:
+        return None, None
+    curr_f = _safe_float(latest_q.get("capex_usd_bil"))
+    yoy_f = _safe_float(latest_q.get("capex_yoy_pct"))
+    if curr_f is None or curr_f < 0.0 or yoy_f is None:
+        return None, None
+
+    dt_latest = _parse_iso_date_safe(latest_q.get("period_end"))
+    ccy_latest = latest_q.get("currency")
+    if dt_latest is None:
+        return None, None
+
+    for qr in q_rows_desc:
+        if qr.get("period_end") == latest_q.get("period_end"):
+            continue
+        dt_k = _parse_iso_date_safe(qr.get("period_end"))
+        if dt_k is None:
+            continue
+        gap = (dt_latest - dt_k).days
+        if 335 <= gap <= 395:
+            if ccy_latest and qr.get("currency") and qr.get("currency") != ccy_latest:
+                return None, None
+            prior_f = _safe_float(qr.get("capex_usd_bil"))
+            if prior_f is not None and prior_f > 0.0:
+                return curr_f, prior_f
+            return None, None
+        if gap > 395:
+            break
+    return None, None
+
+
+def _normalize_capex_cohort_summary(raw: Dict[str, Any]) -> Dict[str, Any]:
+    regime = str(raw.get("cohort_pulse_regime") or "INSUFFICIENT_CAPEX_DATA")
+    members_norm: List[Dict[str, Any]] = []
+    for m in raw.get("members") or []:
+        if not isinstance(m, dict):
+            continue
+        m_reg = str(m.get("capex_pulse_regime") or "INSUFFICIENT_CAPEX_DATA")
+        members_norm.append(
+            {
+                "node_id": str(m.get("node_id") or ""),
+                "name_zh": m.get("name_zh") or m.get("node_id") or "",
+                "ticker": m.get("ticker") or "-",
+                "latest_quarter_label": m.get("latest_quarter_label"),
+                "capex_latest_usd_bil": _safe_float(m.get("capex_latest_usd_bil")),
+                "ttm_capex_usd_bil": _safe_float(m.get("ttm_capex_usd_bil")),
+                "capex_yoy_pct": _safe_float(m.get("capex_yoy_pct")),
+                "capex_intensity_pct": _safe_float(m.get("capex_intensity_pct")),
+                "capex_pulse_regime": m_reg,
+                "capex_pulse_regime_zh": CAPEX_PULSE_REGIME_ZH.get(m_reg, m_reg),
+            }
+        )
+    return {
+        "cohort_id": str(raw.get("cohort_id") or ""),
+        "title_zh": str(raw.get("title_zh") or raw.get("cohort_id") or ""),
+        "member_count": int(raw.get("member_count") or len(members_norm)),
+        "dedup_note": str(raw.get("dedup_note") or ""),
+        "latest_quarter_label": raw.get("latest_quarter_label"),
+        "latest_quarter_total_capex_usd_bil": _safe_float(
+            raw.get("latest_quarter_total_capex_usd_bil")
+        ),
+        "latest_quarter_covered_count": int(raw.get("latest_quarter_covered_count") or 0),
+        "ttm_total_capex_usd_bil": _safe_float(raw.get("ttm_total_capex_usd_bil")),
+        "ttm_covered_count": int(raw.get("ttm_covered_count") or 0),
+        "weighted_yoy_pct": _safe_float(raw.get("weighted_yoy_pct")),
+        "yoy_covered_count": int(raw.get("yoy_covered_count") or 0),
+        "weighted_capex_intensity_pct": _safe_float(raw.get("weighted_capex_intensity_pct")),
+        "cohort_pulse_regime": regime,
+        "cohort_pulse_regime_zh": CAPEX_PULSE_REGIME_ZH.get(regime, regime),
+        "members": members_norm,
+    }
+
+
+def _build_capex_pulse_from_sqlite_readonly(db_path: str) -> Optional[Dict[str, Any]]:
+    """
+    Atlas HTTP 離線時以 SQLite 嚴格唯讀模式 (`mode=ro`) 計算季度 GAAP CapEx 脈衝摘要：
+    - 先檢查 `PRAGMA table_info(companies)` 與 `company_quarterly_history` 存在性，舊版 Schema 優雅回傳 None。
+    - 嚴格依唯一 ticker 去重（`005930.KS` 固定以 `COMP_SAMSUNG_FOUNDRY` 計入一次，與 Atlas 1:1 對齊）。
+    """
+    conn = _open_atlas_sqlite_readonly(db_path)
+    if conn is None:
+        return None
+    try:
+        cur = conn.cursor()
+        comp_cols = {str(r[1]) for r in cur.execute("PRAGMA table_info(companies)").fetchall()}
+        if not set(_CAPEX_REQUIRED_COMPANY_COLS).issubset(comp_cols):
+            return None
+
+        has_q_table = (
+            cur.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='company_quarterly_history'"
+            ).fetchone()
+            is not None
+        )
+        if not has_q_table:
+            return None
+
+        q_cols = {
+            str(r[1]) for r in cur.execute("PRAGMA table_info(company_quarterly_history)").fetchall()
+        }
+        if not set(_CAPEX_REQUIRED_QUARTERLY_COLS).issubset(q_cols):
+            return None
+
+        candidate_ids = sorted(
+            {nid for spec in _CAPEX_COHORT_SPECS for nid in spec["candidate_node_ids"]}
+        )
+        placeholders = ",".join("?" for _ in candidate_ids)
+        comp_rows = [
+            dict(r)
+            for r in cur.execute(
+                f"""
+                SELECT
+                    n.node_id, n.name_zh, n.layer_id,
+                    c.ticker, c.headquarters_country, c.entity_scope, c.valuation_scope,
+                    c.latest_quarter_end, c.capex_latest_usd_bil,
+                    c.capex_yoy_pct, c.capex_pulse_regime, c.fetched_at
+                FROM nodes n
+                JOIN companies c ON n.company_id = c.company_id
+                WHERE n.node_id IN ({placeholders})
+                """,
+                tuple(candidate_ids),
+            ).fetchall()
+        ]
+        if not comp_rows:
+            return None
+
+        nodes_by_id: Dict[str, Dict[str, Any]] = {str(r["node_id"]): r for r in comp_rows}
+        q_rows = [
+            dict(r)
+            for r in cur.execute(
+                f"""
+                SELECT
+                    node_id, period_end, fiscal_quarter_label, currency,
+                    revenue_usd_bil, capex_usd_bil, capex_intensity_pct, capex_yoy_pct
+                FROM company_quarterly_history
+                WHERE node_id IN ({placeholders})
+                ORDER BY node_id ASC, period_end ASC
+                """,
+                tuple(candidate_ids),
+            ).fetchall()
+        ]
+        q_hist_by_node: Dict[str, List[Dict[str, Any]]] = {}
+        for qr in q_rows:
+            q_hist_by_node.setdefault(str(qr["node_id"]), []).append(qr)
+
+        latest_row = cur.execute(
+            "SELECT MAX(fetched_at) FROM companies WHERE fetched_at IS NOT NULL"
+        ).fetchone()
+        fetched_latest = str(latest_row[0]) if (latest_row and latest_row[0]) else None
+        as_of_date = fetched_latest[:10] if fetched_latest else "N/A"
+
+        cohorts_by_id: Dict[str, Dict[str, Any]] = {}
+        any_covered = False
+
+        for spec in _CAPEX_COHORT_SPECS:
+            seen_tickers: Set[str] = set()
+            members: List[Dict[str, Any]] = []
+            latest_capex_sum = 0.0
+            latest_covered_count = 0
+            ttm_capex_sum = 0.0
+            ttm_covered_count = 0
+            yoy_curr_sum = 0.0
+            yoy_prior_sum = 0.0
+            yoy_covered_count = 0
+            int_capex_sum = 0.0
+            int_rev_sum = 0.0
+            latest_labels: List[str] = []
+
+            for cand_nid in spec["candidate_node_ids"]:
+                row = nodes_by_id.get(cand_nid)
+                if not row:
+                    continue
+                raw_tk = str(row.get("ticker") or "").strip().upper()
+                dedup_key = raw_tk if (raw_tk and raw_tk != "PRIVATE") else cand_nid
+                if dedup_key in seen_tickers:
+                    continue
+                seen_tickers.add(dedup_key)
+
+                q_asc = q_hist_by_node.get(cand_nid, [])
+                q_desc = list(reversed(q_asc))
+                latest_q: Optional[Dict[str, Any]] = None
+                if q_desc:
+                    target_pe = row.get("latest_quarter_end")
+                    if target_pe:
+                        latest_q = next(
+                            (q for q in q_desc if q.get("period_end") == target_pe),
+                            q_desc[0],
+                        )
+                    else:
+                        latest_q = q_desc[0]
+
+                ttm_b = _compute_strict_4q_ttm_capex(q_desc)
+                cap_latest = _safe_float(row.get("capex_latest_usd_bil"))
+                latest_q_label = latest_q.get("fiscal_quarter_label") if latest_q else None
+                latest_capex_int = (
+                    _safe_float(latest_q.get("capex_intensity_pct")) if latest_q else None
+                )
+                m_reg = str(row.get("capex_pulse_regime") or "INSUFFICIENT_CAPEX_DATA")
+
+                members.append(
+                    {
+                        "node_id": cand_nid,
+                        "name_zh": row.get("name_zh") or cand_nid,
+                        "ticker": row.get("ticker") or "-",
+                        "latest_quarter_label": latest_q_label,
+                        "capex_latest_usd_bil": cap_latest,
+                        "ttm_capex_usd_bil": ttm_b,
+                        "capex_yoy_pct": _safe_float(row.get("capex_yoy_pct")),
+                        "capex_intensity_pct": latest_capex_int,
+                        "capex_pulse_regime": m_reg,
+                    }
+                )
+
+                if cap_latest is not None:
+                    latest_capex_sum += cap_latest
+                    latest_covered_count += 1
+                    any_covered = True
+                    if latest_q_label:
+                        latest_labels.append(str(latest_q_label))
+
+                if ttm_b is not None:
+                    ttm_capex_sum += ttm_b
+                    ttm_covered_count += 1
+
+                curr_yoy_b, prior_yoy_b = _find_matched_yoy_capex_pair(latest_q, q_desc)
+                if curr_yoy_b is not None and prior_yoy_b is not None and prior_yoy_b > 0.0:
+                    yoy_curr_sum += curr_yoy_b
+                    yoy_prior_sum += prior_yoy_b
+                    yoy_covered_count += 1
+
+                if latest_q is not None:
+                    l_cap = _safe_float(latest_q.get("capex_usd_bil"))
+                    l_rev = _safe_float(latest_q.get("revenue_usd_bil"))
+                    if l_cap is not None and l_rev is not None and l_rev > 0.0:
+                        int_capex_sum += l_cap
+                        int_rev_sum += l_rev
+
+            members.sort(
+                key=lambda m: (
+                    1 if m["capex_latest_usd_bil"] is None else 0,
+                    -(float(m["capex_latest_usd_bil"]) if m["capex_latest_usd_bil"] is not None else 0.0),
+                    str(m["node_id"]),
+                )
+            )
+            weighted_yoy_pct = (
+                round(((yoy_curr_sum - yoy_prior_sum) / yoy_prior_sum) * 100.0, 2)
+                if yoy_prior_sum > 0.0
+                else None
+            )
+            weighted_intensity_pct = (
+                round((int_capex_sum / int_rev_sum) * 100.0, 2) if int_rev_sum > 0.0 else None
+            )
+            cohort_regime = _classify_capex_regime_code(weighted_yoy_pct)
+            cohorts_by_id[spec["cohort_id"]] = _normalize_capex_cohort_summary(
+                {
+                    "cohort_id": spec["cohort_id"],
+                    "title_zh": spec["title_zh"],
+                    "member_count": len(members),
+                    "dedup_note": spec["dedup_note"],
+                    "latest_quarter_label": max(latest_labels) if latest_labels else None,
+                    "latest_quarter_total_capex_usd_bil": (
+                        round(latest_capex_sum, 2) if latest_covered_count > 0 else None
+                    ),
+                    "latest_quarter_covered_count": latest_covered_count,
+                    "ttm_total_capex_usd_bil": (
+                        round(ttm_capex_sum, 2) if ttm_covered_count > 0 else None
+                    ),
+                    "ttm_covered_count": ttm_covered_count,
+                    "weighted_yoy_pct": weighted_yoy_pct,
+                    "yoy_covered_count": yoy_covered_count,
+                    "weighted_capex_intensity_pct": weighted_intensity_pct,
+                    "cohort_pulse_regime": cohort_regime,
+                    "members": members,
+                }
+            )
+
+        if not any_covered:
+            return None
+
+        return {
+            "available": True,
+            "source_mode": "sqlite_readonly_fallback",
+            "source_label": "Atlas SQLite 唯讀快照 (CapEx 脈衝離線降級模式)",
+            "as_of_date": as_of_date,
+            "cohorts": cohorts_by_id,
+            "hyperscalers_csp": cohorts_by_id.get("HYPERSCALERS_CSP"),
+            "fab_memory_capex_anchors": cohorts_by_id.get("FAB_MEMORY_CAPEX_ANCHORS"),
+            "caveat": (
+                f"Atlas FastAPI 離線，改以 SQLite `mode=ro` 唯讀計算（基準日：{as_of_date}）；"
+                "嚴格依唯一母公司代號去重（005930.KS 僅計 COMP_SAMSUNG_FOUNDRY 一次）與連續 4 季 TTM 口徑。"
+            ),
+        }
+    except Exception as exc:
+        logger.debug("Atlas CapEx pulse SQLite fallback failed: %s", exc)
+        return None
+    finally:
+        conn.close()
+
+
+def fetch_capex_pulse_readonly(
+    api_base_url: str = DEFAULT_ATLAS_API_URL,
+    db_path: str = DEFAULT_ATLAS_DB_PATH,
+    timeout: float = DEFAULT_HTTP_TIMEOUT_SEC,
+    allow_sqlite_fallback: bool = True,
+) -> Dict[str, Any]:
+    """
+    Phase 9 唯讀季度 GAAP 資本支出脈衝抓取器：
+    1. 優先呼叫 GET /api/v1/capex/pulse (timeout=2.5s)
+    2. 離線時以 SQLite `mode=ro` 讀取 companies & company_quarterly_history（含舊版 Schema 偵測與 005930.KS 去重）
+    3. 絕不拋出例外、絕不阻斷 Streamlit 渲染
+    """
+    resp = _http_json_request(api_base_url, "/api/v1/capex/pulse", timeout=timeout)
+    if (
+        isinstance(resp, dict)
+        and resp.get("status") == "success"
+        and isinstance(resp.get("data"), dict)
+    ):
+        raw_cohorts = resp["data"].get("cohorts") or []
+        cohorts_by_id: Dict[str, Dict[str, Any]] = {}
+        for c in raw_cohorts:
+            if not isinstance(c, dict):
+                continue
+            cid = str(c.get("cohort_id") or "")
+            if cid in ("HYPERSCALERS_CSP", "FAB_MEMORY_CAPEX_ANCHORS"):
+                cohorts_by_id[cid] = _normalize_capex_cohort_summary(c)
+        if cohorts_by_id:
+            summary = resp.get("summary") or {}
+            as_of_date = summary.get("as_of_date") or "N/A"
+            return {
+                "available": True,
+                "source_mode": "http_live",
+                "source_label": "Atlas Live HTTP API (/api/v1/capex/pulse)",
+                "as_of_date": as_of_date,
+                "cohorts": cohorts_by_id,
+                "hyperscalers_csp": cohorts_by_id.get("HYPERSCALERS_CSP"),
+                "fab_memory_capex_anchors": cohorts_by_id.get("FAB_MEMORY_CAPEX_ANCHORS"),
+                "caveat": (
+                    summary.get("methodology_note")
+                    or "數據取自 Atlas Live API /api/v1/capex/pulse（唯一母公司去重，005930.KS 僅計一次）。"
+                ),
+            }
+
+    if allow_sqlite_fallback:
+        fb = _build_capex_pulse_from_sqlite_readonly(db_path)
+        if fb is not None:
+            return fb
+
+    return {
+        "available": False,
+        "source_mode": "offline",
+        "source_label": "Atlas CapEx 脈衝離線或資料庫尚無季度 CapEx 欄位",
+        "as_of_date": None,
+        "cohorts": {},
+        "hyperscalers_csp": None,
+        "fab_memory_capex_anchors": None,
+        "caveat": "Atlas API 離線且本機資料庫無可用季度 CapEx 欄位，略過 AI 算力 CapEx 脈衝顯示。",
+    }
+
+
+def _to_optional_bool(val: Any) -> Optional[bool]:
+    if val is None:
+        return None
+    return bool(val)
+
+
+def _compute_min_qvalue(q_fwd: Any, q_rev: Any) -> Optional[float]:
+    vals = [v for v in (_safe_float(q_fwd), _safe_float(q_rev)) if v is not None]
+    return min(vals) if vals else None
+
+
+def _compute_max_abs_zscore(z4: Any, z12: Any) -> Optional[float]:
+    vals = [abs(v) for v in (_safe_float(z4), _safe_float(z12)) if v is not None]
+    return max(vals) if vals else None
+
+
+def _is_direction_half_sample_consistent(
+    signal_type: str,
+    fwd_consistent: Optional[bool],
+    rev_consistent: Optional[bool],
+) -> bool:
+    if signal_type == "UPSTREAM_LEADS":
+        return fwd_consistent is True
+    if signal_type == "DOWNSTREAM_LEADS":
+        return rev_consistent is True
+    if signal_type == "BIDIRECTIONAL":
+        return fwd_consistent is True and rev_consistent is True
+    return False
+
+
+def _extract_lead_lag_highlights_from_items(
+    items: Sequence[Dict[str, Any]],
+    raw_summary: Optional[Dict[str, Any]],
+    top_n_leads: int,
+    top_n_divergences: int,
+    strong_divergence_z_threshold: float,
+) -> Optional[Dict[str, Any]]:
+    tested_edges_count = 0
+    unique_tested_pairs: Set[Tuple[str, str]] = set()
+    unique_fdr_sig_pairs: Set[Tuple[str, str]] = set()
+    fdr_significant_count = 0
+    synchronous_count = 0
+    half_sample_consistent_sig_count = 0
+    both_adf_stationary_count = 0
+    as_of_dates: List[str] = []
+
+    consistent_leads: List[Dict[str, Any]] = []
+    strong_divergences: List[Dict[str, Any]] = []
+
+    for row in items:
+        if not isinstance(row, dict):
+            continue
+        sig_type = str(row.get("signal_type") or "")
+        excl_reason = row.get("exclusion_reason")
+        fwd_cons = _to_optional_bool(row.get("forward_half_sample_consistent"))
+        rev_cons = _to_optional_bool(row.get("reverse_half_sample_consistent"))
+        src_adf_ok = _to_optional_bool(row.get("source_adf_stationary"))
+        tgt_adf_ok = _to_optional_bool(row.get("target_adf_stationary"))
+
+        q_fwd = _safe_float(row.get("forward_fdr_qvalue"))
+        q_rev = _safe_float(row.get("reverse_fdr_qvalue"))
+        min_q = _safe_float(row.get("min_qvalue"))
+        if min_q is None:
+            min_q = _compute_min_qvalue(q_fwd, q_rev)
+
+        z4 = _safe_float(row.get("divergence_zscore_4w"))
+        z12 = _safe_float(row.get("divergence_zscore_12w"))
+        max_z = _safe_float(row.get("max_abs_zscore"))
+        if max_z is None:
+            max_z = _compute_max_abs_zscore(z4, z12)
+
+        dir_consistent = _is_direction_half_sample_consistent(sig_type, fwd_cons, rev_cons)
+        if row.get("as_of_date"):
+            as_of_dates.append(str(row["as_of_date"]))
+
+        is_fdr_sig = sig_type in ("UPSTREAM_LEADS", "DOWNSTREAM_LEADS", "BIDIRECTIONAL")
+        if excl_reason is None:
+            tested_edges_count += 1
+            if sig_type == "SYNCHRONOUS_EFFICIENT":
+                synchronous_count += 1
+            if row.get("source_ticker") and row.get("target_ticker"):
+                pair_key = (str(row["source_ticker"]), str(row["target_ticker"]))
+                unique_tested_pairs.add(pair_key)
+                if is_fdr_sig:
+                    unique_fdr_sig_pairs.add(pair_key)
+            if src_adf_ok is True and tgt_adf_ok is True:
+                both_adf_stationary_count += 1
+
+        if is_fdr_sig:
+            fdr_significant_count += 1
+            if dir_consistent:
+                half_sample_consistent_sig_count += 1
+                if sig_type == "UPSTREAM_LEADS":
+                    best_lag = row.get("forward_best_lag_weeks")
+                    cum_beta = _safe_float(row.get("forward_cum_beta"))
+                elif sig_type == "DOWNSTREAM_LEADS":
+                    best_lag = row.get("reverse_best_lag_weeks")
+                    cum_beta = _safe_float(row.get("reverse_cum_beta"))
+                else:
+                    if q_rev is None or (q_fwd is not None and q_fwd <= q_rev):
+                        best_lag = row.get("forward_best_lag_weeks")
+                        cum_beta = _safe_float(row.get("forward_cum_beta"))
+                    else:
+                        best_lag = row.get("reverse_best_lag_weeks")
+                        cum_beta = _safe_float(row.get("reverse_cum_beta"))
+
+                consistent_leads.append(
+                    {
+                        "edge_id": int(row.get("edge_id") or 0),
+                        "source_node_id": str(row.get("source_node_id") or ""),
+                        "target_node_id": str(row.get("target_node_id") or ""),
+                        "source_name_zh": row.get("source_name_zh") or row.get("source_node_id") or "",
+                        "target_name_zh": row.get("target_name_zh") or row.get("target_node_id") or "",
+                        "source_ticker": row.get("source_ticker") or "-",
+                        "target_ticker": row.get("target_ticker") or "-",
+                        "signal_type": sig_type,
+                        "signal_type_zh": LEAD_LAG_SIGNAL_ZH.get(sig_type, sig_type),
+                        "flow_channel": row.get("flow_channel"),
+                        "is_cross_border": bool(row.get("is_cross_border")),
+                        "both_standalone": bool(row.get("both_standalone")),
+                        "min_qvalue": min_q,
+                        "forward_fdr_qvalue": q_fwd,
+                        "reverse_fdr_qvalue": q_rev,
+                        "best_lag_weeks": int(best_lag) if best_lag is not None else None,
+                        "cum_beta": cum_beta,
+                        "forward_best_lag_weeks": (
+                            int(row["forward_best_lag_weeks"])
+                            if row.get("forward_best_lag_weeks") is not None
+                            else None
+                        ),
+                        "reverse_best_lag_weeks": (
+                            int(row["reverse_best_lag_weeks"])
+                            if row.get("reverse_best_lag_weeks") is not None
+                            else None
+                        ),
+                        "forward_cum_beta": _safe_float(row.get("forward_cum_beta")),
+                        "reverse_cum_beta": _safe_float(row.get("reverse_cum_beta")),
+                        "direction_half_sample_consistent": True,
+                    }
+                )
+
+        if (
+            excl_reason is None
+            and max_z is not None
+            and max_z >= float(strong_divergence_z_threshold)
+        ):
+            div_status = str(row.get("divergence_status") or "ALIGNED")
+            strong_divergences.append(
+                {
+                    "edge_id": int(row.get("edge_id") or 0),
+                    "source_node_id": str(row.get("source_node_id") or ""),
+                    "target_node_id": str(row.get("target_node_id") or ""),
+                    "source_name_zh": row.get("source_name_zh") or row.get("source_node_id") or "",
+                    "target_name_zh": row.get("target_name_zh") or row.get("target_node_id") or "",
+                    "source_ticker": row.get("source_ticker") or "-",
+                    "target_ticker": row.get("target_ticker") or "-",
+                    "signal_type": sig_type,
+                    "divergence_status": div_status,
+                    "divergence_status_zh": DIVERGENCE_STATUS_ZH.get(div_status, div_status),
+                    "divergence_spread_4w_pct": _safe_float(row.get("divergence_spread_4w_pct")),
+                    "divergence_zscore_4w": z4,
+                    "divergence_spread_12w_pct": _safe_float(row.get("divergence_spread_12w_pct")),
+                    "divergence_zscore_12w": z12,
+                    "max_abs_zscore": round(max_z, 4),
+                    "both_standalone": bool(row.get("both_standalone")),
+                    "is_cross_border": bool(row.get("is_cross_border")),
+                }
+            )
+
+    rs = raw_summary if isinstance(raw_summary, dict) else {}
+    eff_tested = int(
+        rs.get("tested_edges_count")
+        if rs.get("tested_edges_count") is not None
+        else tested_edges_count
+    )
+    if eff_tested <= 0:
+        return None
+
+    eff_unique_tested = int(
+        rs.get("unique_tested_ticker_pairs")
+        if rs.get("unique_tested_ticker_pairs") is not None
+        else len(unique_tested_pairs)
+    )
+    eff_fdr_sig = int(
+        rs.get("fdr_significant_count")
+        if rs.get("fdr_significant_count") is not None
+        else fdr_significant_count
+    )
+    eff_unique_fdr_sig = int(
+        rs.get("unique_fdr_significant_pairs")
+        if rs.get("unique_fdr_significant_pairs") is not None
+        else len(unique_fdr_sig_pairs)
+    )
+    eff_fdr_rate = _safe_float(rs.get("fdr_significant_rate_pct"))
+    if eff_fdr_rate is None:
+        eff_fdr_rate = round((100.0 * eff_fdr_sig) / eff_tested, 2)
+
+    eff_unique_fdr_rate = (
+        round((100.0 * eff_unique_fdr_sig) / eff_unique_tested, 2)
+        if eff_unique_tested > 0
+        else 0.0
+    )
+
+    sig_counts = rs.get("signal_counts")
+    if isinstance(sig_counts, dict) and sig_counts.get("SYNCHRONOUS_EFFICIENT") is not None:
+        eff_sync_cnt = int(sig_counts.get("SYNCHRONOUS_EFFICIENT") or 0)
+    else:
+        eff_sync_cnt = synchronous_count
+    synchronous_rate_pct = round((100.0 * eff_sync_cnt) / eff_tested, 2)
+
+    eff_adf_rate = _safe_float(rs.get("adf_stationary_edge_rate_pct"))
+    if eff_adf_rate is None:
+        eff_adf_rate = round((100.0 * both_adf_stationary_count) / eff_tested, 2)
+
+    eff_consistent_cnt = int(
+        rs.get("half_sample_consistent_significant_count")
+        if rs.get("half_sample_consistent_significant_count") is not None
+        else half_sample_consistent_sig_count
+    )
+    as_of_date = rs.get("as_of_date") or (max(as_of_dates) if as_of_dates else "N/A")
+
+    consistent_leads.sort(
+        key=lambda x: (
+            1 if x["min_qvalue"] is None else 0,
+            float(x["min_qvalue"]) if x["min_qvalue"] is not None else 0.0,
+            int(x["edge_id"]),
+        )
+    )
+    strong_divergences.sort(
+        key=lambda x: (
+            -float(x["max_abs_zscore"]),
+            int(x["edge_id"]),
+        )
+    )
+
+    return {
+        "summary": {
+            "tested_edges_count": eff_tested,
+            "unique_tested_ticker_pairs": eff_unique_tested,
+            "fdr_significant_count": eff_fdr_sig,
+            "unique_fdr_significant_pairs": eff_unique_fdr_sig,
+            "fdr_significant_rate_pct": eff_fdr_rate,
+            "unique_fdr_significant_rate_pct": eff_unique_fdr_rate,
+            "synchronous_count": eff_sync_cnt,
+            "synchronous_rate_pct": synchronous_rate_pct,
+            "half_sample_consistent_significant_count": eff_consistent_cnt,
+            "strong_divergence_count": len(strong_divergences),
+            "adf_stationary_edge_rate_pct": eff_adf_rate,
+            "as_of_date": as_of_date,
+        },
+        "top_consistent_leads": consistent_leads[: max(int(top_n_leads), 1)],
+        "top_strong_divergences": strong_divergences[: max(int(top_n_divergences), 1)],
+    }
+
+
+def _build_lead_lag_highlights_from_sqlite_readonly(
+    db_path: str,
+    top_n_leads: int,
+    top_n_divergences: int,
+    strong_divergence_z_threshold: float,
+) -> Optional[Dict[str, Any]]:
+    """Atlas HTTP 離線時以 SQLite `mode=ro` 讀取 `edge_lead_lag_stats`（舊版 DB 無此表時優雅回傳 None）。"""
+    conn = _open_atlas_sqlite_readonly(db_path)
+    if conn is None:
+        return None
+    try:
+        cur = conn.cursor()
+        has_table = (
+            cur.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='edge_lead_lag_stats'"
+            ).fetchone()
+            is not None
+        )
+        if not has_table:
+            return None
+
+        ll_cols = {
+            str(r[1]) for r in cur.execute("PRAGMA table_info(edge_lead_lag_stats)").fetchall()
+        }
+        if not set(_LEAD_LAG_REQUIRED_COLS).issubset(ll_cols):
+            return None
+
+        rows = [
+            dict(r)
+            for r in cur.execute(
+                """
+                SELECT
+                    ll.edge_id,
+                    ll.source_node_id,
+                    ll.target_node_id,
+                    ll.source_ticker,
+                    ll.target_ticker,
+                    ll.both_standalone,
+                    ll.is_cross_border,
+                    ll.signal_type,
+                    ll.exclusion_reason,
+                    ll.source_adf_stationary,
+                    ll.target_adf_stationary,
+                    ll.forward_fdr_qvalue,
+                    ll.reverse_fdr_qvalue,
+                    ll.forward_best_lag_weeks,
+                    ll.reverse_best_lag_weeks,
+                    ll.forward_cum_beta,
+                    ll.reverse_cum_beta,
+                    ll.forward_half_sample_consistent,
+                    ll.reverse_half_sample_consistent,
+                    ll.divergence_spread_4w_pct,
+                    ll.divergence_zscore_4w,
+                    ll.divergence_spread_12w_pct,
+                    ll.divergence_zscore_12w,
+                    ll.divergence_status,
+                    ll.as_of_date,
+                    e.flow_channel,
+                    src.name_zh AS source_name_zh,
+                    tgt.name_zh AS target_name_zh
+                FROM edge_lead_lag_stats ll
+                LEFT JOIN edges e ON ll.edge_id = e.edge_id
+                LEFT JOIN nodes src ON ll.source_node_id = src.node_id
+                LEFT JOIN nodes tgt ON ll.target_node_id = tgt.node_id
+                ORDER BY ll.edge_id ASC
+                """
+            ).fetchall()
+        ]
+        if not rows:
+            return None
+
+        extracted = _extract_lead_lag_highlights_from_items(
+            items=rows,
+            raw_summary=None,
+            top_n_leads=top_n_leads,
+            top_n_divergences=top_n_divergences,
+            strong_divergence_z_threshold=strong_divergence_z_threshold,
+        )
+        if extracted is None:
+            return None
+
+        return {
+            "available": True,
+            "source_mode": "sqlite_readonly_fallback",
+            "source_label": "Atlas SQLite 唯讀快照 (Lead-Lag 離線降級模式)",
+            "summary": extracted["summary"],
+            "top_consistent_leads": extracted["top_consistent_leads"],
+            "top_strong_divergences": extracted["top_strong_divergences"],
+            "caveat": LEAD_LAG_RESEARCH_CAVEAT,
+        }
+    except Exception as exc:
+        logger.debug("Atlas Lead-Lag SQLite fallback failed: %s", exc)
+        return None
+    finally:
+        conn.close()
+
+
+def fetch_lead_lag_highlights_readonly(
+    api_base_url: str = DEFAULT_ATLAS_API_URL,
+    db_path: str = DEFAULT_ATLAS_DB_PATH,
+    timeout: float = DEFAULT_HTTP_TIMEOUT_SEC,
+    allow_sqlite_fallback: bool = True,
+    top_n_leads: int = 5,
+    top_n_divergences: int = 5,
+    strong_divergence_z_threshold: float = 2.0,
+) -> Dict[str, Any]:
+    """
+    Phase 8 唯讀實證股價 Lead-Lag 與強烈殘差背離摘要抓取器：
+    1. 優先呼叫 GET /api/v1/econometrics/lead-lag (timeout=2.5s)
+    2. 離線時以 SQLite `mode=ro` 讀取 `edge_lead_lag_stats`（舊版無此表時優雅回傳 available=False）
+    3. 強制附帶研究限定警語（「僅供實證研究與背離監測參考，非自動交易訊號」）
+    """
+    resp = _http_json_request(api_base_url, "/api/v1/econometrics/lead-lag", timeout=timeout)
+    if (
+        isinstance(resp, dict)
+        and resp.get("status") == "success"
+        and isinstance(resp.get("data"), list)
+    ):
+        extracted = _extract_lead_lag_highlights_from_items(
+            items=resp.get("data") or [],
+            raw_summary=resp.get("summary") if isinstance(resp.get("summary"), dict) else None,
+            top_n_leads=top_n_leads,
+            top_n_divergences=top_n_divergences,
+            strong_divergence_z_threshold=strong_divergence_z_threshold,
+        )
+        if extracted is not None:
+            return {
+                "available": True,
+                "source_mode": "http_live",
+                "source_label": "Atlas Live HTTP API (/api/v1/econometrics/lead-lag)",
+                "summary": extracted["summary"],
+                "top_consistent_leads": extracted["top_consistent_leads"],
+                "top_strong_divergences": extracted["top_strong_divergences"],
+                "caveat": LEAD_LAG_RESEARCH_CAVEAT,
+            }
+
+    if allow_sqlite_fallback:
+        fb = _build_lead_lag_highlights_from_sqlite_readonly(
+            db_path=db_path,
+            top_n_leads=top_n_leads,
+            top_n_divergences=top_n_divergences,
+            strong_divergence_z_threshold=strong_divergence_z_threshold,
+        )
+        if fb is not None:
+            return fb
+
+    return {
+        "available": False,
+        "source_mode": "offline",
+        "source_label": "Atlas Lead-Lag 離線或資料庫尚無計量統計表",
+        "summary": {},
+        "top_consistent_leads": [],
+        "top_strong_divergences": [],
+        "caveat": f"Atlas Lead-Lag 統計目前離線或尚無資料。{LEAD_LAG_RESEARCH_CAVEAT}",
+    }
+
+
+def run_compound_shock_readonly(
+    scenario: Union[str, Dict[str, Any]] = "taiwan_strait_blockade_plus_tariff",
+    api_base_url: str = DEFAULT_ATLAS_API_URL,
+    timeout: float = DEFAULT_HTTP_TIMEOUT_SEC,
+    top_n: int = 10,
+) -> Dict[str, Any]:
+    """
+    Phase 7 嚴格唯讀零寫入複合「量 × 價」正交衝擊模擬對照（呼叫 POST /api/v1/simulate/compound-shock）：
+    - 內建情境：`"taiwan_strait_blockade_plus_tariff"`、`"jpy_carry_unwind_plus_jp_material_disruption"`
+    - 強制傳入 `"log_to_db": False`（100% ZERO-WRITE on Atlas）
+    - 逾時 2.5s 自動優雅降級，絕不拋出例外或阻斷 Streamlit
+    """
+    scenario_key: str
+    scenario_title: str
+    req_payload: Dict[str, Any]
+
+    if isinstance(scenario, str):
+        preset = BUILTIN_COMPOUND_SHOCK_SCENARIOS.get(scenario)
+        if preset is None:
+            return {
+                "available": False,
+                "source_mode": "offline",
+                "scenario_key": scenario,
+                "scenario_title": scenario,
+                "parameters": {},
+                "summary": {},
+                "top_affected": [],
+                "caveat": f"未支援之內建複合衝擊情境鍵值: {scenario}",
+            }
+        scenario_key = scenario
+        scenario_title = str(preset["title_zh"])
+        req_payload = json.loads(json.dumps(preset["payload"]))
+    elif isinstance(scenario, dict):
+        scenario_key = str(scenario.get("scenario_label") or "custom_compound_shock")
+        scenario_title = str(scenario.get("scenario_label") or "自訂複合量價衝擊情境")
+        req_payload = json.loads(json.dumps(scenario))
+    else:
+        return {
+            "available": False,
+            "source_mode": "offline",
+            "scenario_key": "invalid",
+            "scenario_title": "無效複合衝擊情境參數",
+            "parameters": {},
+            "summary": {},
+            "top_affected": [],
+            "caveat": "scenario 參數必須為內建複合情境字串鍵值或請求字典。",
+        }
+
+    # 100% ZERO-WRITE 保護：強制鎖死 log_to_db=False
+    req_payload["log_to_db"] = False
+    if not str(req_payload.get("scenario_label") or "").strip():
+        req_payload["scenario_label"] = scenario_title
+
+    resp = _http_json_request(
+        api_base_url,
+        "/api/v1/simulate/compound-shock",
+        method="POST",
+        payload=req_payload,
+        timeout=timeout,
+    )
+    if (
+        isinstance(resp, dict)
+        and resp.get("status") == "success"
+        and isinstance(resp.get("data"), dict)
+    ):
+        data = resp["data"]
+        raw_sum = dict(data.get("summary") or {})
+        summary = {
+            **raw_sum,
+            "affected_count": int(raw_sum.get("affected_count") or 0),
+            "qty_affected_count": int(raw_sum.get("qty_affected_count") or 0),
+            "price_affected_count": int(raw_sum.get("price_affected_count") or 0),
+            "dual_hit_count": int(raw_sum.get("dual_hit_count") or 0),
+            "qty_total_ebit_impact_bil": _safe_float(raw_sum.get("qty_total_ebit_impact_bil")),
+            "price_standalone_ebit_impact_bil": _safe_float(
+                raw_sum.get("price_standalone_ebit_impact_bil")
+            ),
+            "price_surviving_ebit_impact_bil": _safe_float(
+                raw_sum.get("price_surviving_ebit_impact_bil")
+            ),
+            "interaction_overlap_adjustment_bil": _safe_float(
+                raw_sum.get("interaction_overlap_adjustment_bil")
+            ),
+            "compound_total_ebit_impact_bil": _safe_float(
+                raw_sum.get("compound_total_ebit_impact_bil")
+            ),
+            "max_margin_compression_bps": _safe_float(raw_sum.get("max_margin_compression_bps")),
+            "turned_negative_count": int(raw_sum.get("turned_negative_count") or 0),
+            "near_zero_earnings_count": int(raw_sum.get("near_zero_earnings_count") or 0),
+        }
+
+        top_affected: List[Dict[str, Any]] = []
+        for node in data.get("affected_nodes") or []:
+            if not isinstance(node, dict):
+                continue
+            escope = str(node.get("entity_scope") or "CONSOLIDATED").upper()
+            if escope == "INTERNAL_DIVISION":
+                continue
+            qty_ebit = _safe_float(node.get("qty_ebit_impact_bil"))
+            price_surv_ebit = _safe_float(node.get("price_ebit_impact_surviving_bil"))
+            overlap_adj = _safe_float(node.get("interaction_overlap_adjustment_bil"))
+            comp_ebit = _safe_float(node.get("compound_ebit_impact_bil"))
+            rerating = node.get("valuation_rerating")
+            top_affected.append(
+                {
+                    "node_id": node.get("node_id"),
+                    "name_zh": node.get("name_zh") or node.get("node_id"),
+                    "ticker": node.get("ticker") or "-",
+                    "layer_id": node.get("layer_id"),
+                    "headquarters_country": node.get("headquarters_country"),
+                    "entity_scope": escope,
+                    "qty_severity_pct": _safe_float(node.get("qty_severity_pct")),
+                    "qty_ebit": qty_ebit,
+                    "qty_ebit_impact_bil": qty_ebit,
+                    "price_surviving_ebit": price_surv_ebit,
+                    "price_ebit_impact_surviving_bil": price_surv_ebit,
+                    "interaction_overlap_adjustment_bil": overlap_adj,
+                    "compound_ebit": comp_ebit,
+                    "compound_ebit_impact_bil": comp_ebit,
+                    "gm_delta_bps": _safe_float(node.get("gm_delta_bps")),
+                    "om_delta_bps": _safe_float(node.get("om_delta_bps")),
+                    "valuation_rerating": dict(rerating) if isinstance(rerating, dict) else {},
+                }
+            )
+            if len(top_affected) >= max(int(top_n), 1):
+                break
+
+        return {
+            "available": True,
+            "source_mode": "http_live",
+            "scenario_key": scenario_key,
+            "scenario_title": scenario_title,
+            "parameters": data.get("parameters") or req_payload,
+            "summary": summary,
+            "top_affected": top_affected,
+            "caveat": (
+                raw_sum.get("methodology_note")
+                or "嚴格唯讀零寫入 (log_to_db=False)：Atlas 非重疊正交複合『量 × 價』衝擊拆解與衝擊後隱含 P/E 重評。"
+            ),
+        }
+
+    return {
+        "available": False,
+        "source_mode": "offline",
+        "scenario_key": scenario_key,
+        "scenario_title": scenario_title,
+        "parameters": req_payload,
+        "summary": {},
+        "top_affected": [],
+        "caveat": (
+            f"Atlas FastAPI ({api_base_url}) 目前離線或逾時 ({timeout:.1f}s)，"
+            "暫無法取得即時複合『量 × 價』衝擊正交拆解（可執行 Tech_Supply_Chain_Atlas\\run_atlas_server.bat 啟動）。"
+        ),
+    }
+
+
 def _fmt_num(val: Optional[float], suffix: str = "", decimals: int = 1) -> str:
     if val is None:
         return "N/A"
@@ -2041,10 +3194,18 @@ def _format_cycle_deltas(item: Dict[str, Any]) -> str:
     return ", ".join(parts)
 
 
+def _fmt_signed_num(val: Optional[float], suffix: str = "", decimals: int = 1) -> str:
+    if val is None:
+        return "N/A"
+    return f"{val:+.{decimals}f}{suffix}"
+
+
 def format_briefing_markdown(
     briefing: Dict[str, Any],
     xray_result: Optional[Dict[str, Any]] = None,
     section_heading: str = "#### 3. 全球半導體與 AI 供應鏈瓶頸與景氣位階摘要 (Atlas Snapshot)",
+    capex_pulse: Optional[Dict[str, Any]] = None,
+    lead_lag_highlights: Optional[Dict[str, Any]] = None,
 ) -> str:
     """
     將供應鏈研究簡報與可選 X-Ray 格式化為精煉 Markdown 區塊，
@@ -2168,6 +3329,86 @@ def format_briefing_markdown(
             f"`ENTITY_LIST` 實體清單 `{entity_list_n}` 家。"
         )
 
+    # Phase 9 可選 AI 算力 CapEx 脈衝區段
+    if isinstance(capex_pulse, dict) and capex_pulse.get("available"):
+        cohorts_map = capex_pulse.get("cohorts") or {}
+        csp = capex_pulse.get("hyperscalers_csp") or cohorts_map.get("HYPERSCALERS_CSP")
+        fab = capex_pulse.get("fab_memory_capex_anchors") or cohorts_map.get("FAB_MEMORY_CAPEX_ANCHORS")
+        capex_parts: List[str] = []
+        if isinstance(csp, dict):
+            q_lbl = csp.get("latest_quarter_label") or "最新季"
+            capex_parts.append(
+                f"雲端四巨頭 ({q_lbl}) 最新單季合計 `${_fmt_num(csp.get('latest_quarter_total_capex_usd_bil'), 'B', 2)}`"
+                f"（YoY `{_fmt_signed_num(csp.get('weighted_yoy_pct'), '%', 1)}`，"
+                f"4Q TTM `${_fmt_num(csp.get('ttm_total_capex_usd_bil'), 'B', 2)}`，"
+                f"強度 `{_fmt_num(csp.get('weighted_capex_intensity_pct'), '%', 1)}`，"
+                f"狀態 `{csp.get('cohort_pulse_regime_zh') or csp.get('cohort_pulse_regime', 'N/A')}`）"
+            )
+        if isinstance(fab, dict):
+            q_lbl = fab.get("latest_quarter_label") or "最新季"
+            capex_parts.append(
+                f"5 大晶圓/記憶體廠（`005930.KS` 去重，{q_lbl}）最新單季合計 `${_fmt_num(fab.get('latest_quarter_total_capex_usd_bil'), 'B', 2)}`"
+                f"（YoY `{_fmt_signed_num(fab.get('weighted_yoy_pct'), '%', 1)}`，"
+                f"4Q TTM `${_fmt_num(fab.get('ttm_total_capex_usd_bil'), 'B', 2)}`，"
+                f"強度 `{_fmt_num(fab.get('weighted_capex_intensity_pct'), '%', 1)}`）"
+            )
+        if capex_parts:
+            lines.append(f"- **AI 算力 CapEx 脈衝**：{'；'.join(capex_parts)}。")
+
+    # Phase 8 可選實證股價 Lead-Lag 與強烈殘差背離區段（僅供研究，非交易訊號）
+    if isinstance(lead_lag_highlights, dict) and lead_lag_highlights.get("available"):
+        ll_sum = lead_lag_highlights.get("summary") or {}
+        sync_pct = _safe_float(ll_sum.get("synchronous_rate_pct"))
+        uniq_fdr_pct = _safe_float(ll_sum.get("unique_fdr_significant_rate_pct"))
+        if uniq_fdr_pct is None:
+            u_tot = int(ll_sum.get("unique_tested_ticker_pairs") or 0)
+            u_sig = int(ll_sum.get("unique_fdr_significant_pairs") or 0)
+            uniq_fdr_pct = round((100.0 * u_sig) / u_tot, 2) if u_tot > 0 else _safe_float(
+                ll_sum.get("fdr_significant_rate_pct")
+            )
+        adf_pct = _safe_float(ll_sum.get("adf_stationary_edge_rate_pct"))
+        lines.append(
+            f"- **實證股價 Lead-Lag 與強烈殘差背離（研究參考，非自動交易訊號）**："
+            f"已檢定 `{int(ll_sum.get('tested_edges_count') or 0)}` 條邊（`{int(ll_sum.get('unique_tested_ticker_pairs') or 0)}` 組獨立代碼對；"
+            f"ADF 定態 `{_fmt_num(adf_pct, '%', 1)}`），其中效率市場同步比例達 `{_fmt_num(sync_pct, '%', 1)}`，"
+            f"通過 BH-FDR (q<0.10) 顯著比例為 `{_fmt_num(uniq_fdr_pct, '%', 1)}` 獨立代碼對"
+            f"（`{int(ll_sum.get('unique_fdr_significant_pairs') or 0)}` 組 / `{int(ll_sum.get('fdr_significant_count') or 0)}` 條邊）。"
+        )
+        top_leads = lead_lag_highlights.get("top_consistent_leads") or []
+        if top_leads:
+            lead_parts: List[str] = []
+            for ld in top_leads[:3]:
+                q_val = _safe_float(ld.get("min_qvalue"))
+                q_str = f"q={q_val:.4f}" if q_val is not None else "q=N/A"
+                lag_v = ld.get("best_lag_weeks")
+                lag_str = f"lag {lag_v}w" if lag_v is not None else ""
+                beta_v = _safe_float(ld.get("cum_beta"))
+                beta_str = f"Σβ={beta_v:+.2f}" if beta_v is not None else ""
+                metrics = ", ".join(p for p in (q_str, lag_str, beta_str) if p)
+                sig_zh = ld.get("signal_type_zh") or LEAD_LAG_SIGNAL_ZH.get(
+                    str(ld.get("signal_type") or ""), str(ld.get("signal_type") or "")
+                )
+                lead_parts.append(
+                    f"{ld.get('source_name_zh')}({ld.get('source_ticker', '-')})→"
+                    f"{ld.get('target_name_zh')}({ld.get('target_ticker', '-')}) [{sig_zh}, {metrics}]"
+                )
+            lines.append(f"  - **Top 3 穩健顯著領先邊（前後半樣本方向一致）**：{'、'.join(lead_parts)}")
+        top_divs = lead_lag_highlights.get("top_strong_divergences") or []
+        if top_divs:
+            div_parts: List[str] = []
+            for dv in top_divs[:3]:
+                mz = _safe_float(dv.get("max_abs_zscore"))
+                div_zh = dv.get("divergence_status_zh") or DIVERGENCE_STATUS_ZH.get(
+                    str(dv.get("divergence_status") or ""), str(dv.get("divergence_status") or "")
+                )
+                div_parts.append(
+                    f"{dv.get('source_name_zh')}({dv.get('source_ticker', '-')}) vs "
+                    f"{dv.get('target_name_zh')}({dv.get('target_ticker', '-')}) "
+                    f"[{div_zh}, max|Z|={_fmt_num(mz, '', 2)}]"
+                )
+            lines.append(f"  - **Top 3 強烈殘差背離（|Z| ≥ 2.0）**：{'、'.join(div_parts)}")
+        lines.append(f"  - **研究邊界聲明**：{lead_lag_highlights.get('caveat', LEAD_LAG_RESEARCH_CAVEAT)}")
+
     # 可選 X-Ray 區段
     if xray_result:
         cov = xray_result.get("coverage") or {}
@@ -2243,6 +3484,8 @@ def format_briefing_markdown(
 def format_briefing_for_llm_prompt(
     briefing: Dict[str, Any],
     xray_result: Optional[Dict[str, Any]] = None,
+    capex_pulse: Optional[Dict[str, Any]] = None,
+    lead_lag_highlights: Optional[Dict[str, Any]] = None,
 ) -> str:
     """
     產生專供 Gemini 投研 Agent 使用的結構化實證上下文，強制內嵌反幻覺約束條件。
@@ -2251,6 +3494,8 @@ def format_briefing_for_llm_prompt(
         briefing,
         xray_result=xray_result,
         section_heading="【Tech_Supply_Chain_Atlas 實體供應鏈實證快照】",
+        capex_pulse=capex_pulse,
+        lead_lag_highlights=lead_lag_highlights,
     )
     guardrail = (
         "\n【供應鏈實證引用鐵律（嚴禁幻覺）】：\n"
@@ -2262,4 +3507,13 @@ def format_briefing_for_llm_prompt(
         "`PEAK_ROLLOVER_ALERT`（見頂反轉警戒：季報已出現毛利率／營益率下滑或庫存堆積裂縫）屬截然不同的基本面訊號，"
         "評論 `CYCLICAL_PEAK_TRAP` 時必須嚴格區分其 `cycle_phase`、`ΔOM` 與 `ΔDIO` 實證。"
     )
+    has_capex = isinstance(capex_pulse, dict) and bool(capex_pulse.get("available"))
+    has_lead_lag = isinstance(lead_lag_highlights, dict) and bool(lead_lag_highlights.get("available"))
+    if has_capex or has_lead_lag:
+        guardrail += (
+            "\n5. 若快照包含「AI 算力 CapEx 脈衝」或「實證股價 Lead-Lag 與強烈殘差背離」："
+            "引用 CapEx 金額必須嚴格遵守唯一母公司去重口徑（`005930.KS` 僅計一次）；"
+            "所有 Lead-Lag 與殘差背離（|Z| ≥ 2.0）僅供實證研究與背離監測參考，絕非自動交易訊號或保證套利，"
+            "嚴禁轉化為直接下單指令，並須誠實揭露多數邊於週頻屬有效市場同步定價。"
+        )
     return f"{md}\n{guardrail}"
