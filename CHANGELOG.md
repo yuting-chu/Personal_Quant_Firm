@@ -4,6 +4,22 @@
 
 ---
 
+## [1.26.2] - 2026-12-31
+
+### 🛡️ 跨倉 P0-2 / P1 / P2 加固：最新季錨定 4Q TTM CapEx、畸形 HTTP JSON 容錯與唯讀格式化防呆
+
+#### 修復與加固 (Fixed & Hardened)
+- **📐 最新季錨定嚴格 4Q TTM 與畸形回傳容錯 (`modules/atlas_client.py`)**：
+  - 跨倉對齊 Atlas `89c2ac4` 審計修復（P0-2）：`_compute_strict_4q_ttm_capex()` 嚴格以最新季 (`index 0`) 為錨點（首尾 `240~335` 天、相鄰 `55~125` 天），財報斷層（如 AMZN）回傳 `None` 絕不混入過期視窗；透過 `_format_capex_ttm_phrase()` 於簡報與 LLM Prompt 明確標註部分連續覆蓋率（如 `4Q TTM $400.16B (3/4 家連續)`），並以 `_fmt_usd_bil()` 杜絕 `None` 輸出 `$N/A`。
+  - 強化 `run_compound_shock_readonly()`、`run_price_shock_readonly()`、`fetch_capex_pulse_readonly()` 與 `fetch_lead_lag_highlights_readonly()` 對畸形 HTTP JSON、異常欄位型別與不可 JSON 序列化自訂 payload 之離線安全降級，全線強制鎖死 `log_to_db=False`，並新增 `_dedup_top_by_ticker_pair()` 雙向去重與 `_safe_int()` / `_safe_opt_int()` 防禦轉換。
+- **📊 產業與風控唯讀展示防呆 (`views/tab_industry.py` & `views/tab_risk.py`)**：
+  - `tab_industry.py` 新增 `_format_capex_ttm_delta()` 呈現部分連續覆蓋率註記、支援 `prefer_http` 快取切換，並防禦異常 lag 型別。
+  - `tab_risk.py` 新增 `_format_signed_usd_bil()`（正負號嚴格置於 `$` 之前）、`_safe_int_val()` 與異常 `summary` 防呆，並修正 `_build_compound_shock_table_rows()` 先過濾 `INTERNAL_DIVISION` 後再截取 Top 10（**零交易核心與風控熔斷異動**）。
+- **🧪 擴充跨倉審計回歸測試 (`tests/test_atlas_client.py`)**：
+  - 新增 4 項 P0-2 / P1-1 / P1-2 / P2 回歸測試（涵蓋最新季錨定 4Q TTM 與 3/4 覆蓋格式化、符號與 `$N/A` 防呆、畸形 HTTP JSON／非序列化參數降級、Lead-Lag 雙向去重與 `INTERNAL_DIVISION` 先濾後取 Top 10），Atlas 測試擴充至 **27 項**，全專案 **71 項單元測試 100% 通過**。
+
+---
+
 ## [1.26.1] - 2026-12-29
 
 ### 🔗 對接 Atlas Phase 7–9 唯讀研究引擎（複合量×價衝擊、Lead-Lag 實證、AI CapEx 脈衝）與 `12/27` 週報對帳校正

@@ -366,6 +366,8 @@ _LEAD_LAG_REQUIRED_COLS: Tuple[str, ...] = (
     "target_node_id",
     "source_ticker",
     "target_ticker",
+    "both_standalone",
+    "is_cross_border",
     "signal_type",
     "exclusion_reason",
     "source_adf_stationary",
@@ -539,6 +541,27 @@ def _safe_float(val: Any) -> Optional[float]:
         return None
 
 
+def _safe_opt_int(val: Any) -> Optional[int]:
+    """安全轉換為整數；嚴格拒絕 None、空字串、bool、NaN、Inf 與非數值字串。"""
+    if val is None or val == "" or isinstance(val, bool):
+        return None
+    if isinstance(val, int):
+        return val
+    try:
+        f = float(val)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(f):
+        return None
+    return int(round(f))
+
+
+def _safe_int(val: Any, default: int = 0) -> int:
+    """安全轉換為整數；無法解析或非法值（None/bool/NaN/Inf/非數值）回傳 default。"""
+    parsed = _safe_opt_int(val)
+    return parsed if parsed is not None else default
+
+
 def _http_json_request(
     base_url: str,
     path: str,
@@ -551,7 +574,11 @@ def _http_json_request(
     data_bytes = None
     headers = {"Accept": "application/json"}
     if payload is not None:
-        data_bytes = json.dumps(payload).encode("utf-8")
+        try:
+            data_bytes = json.dumps(payload).encode("utf-8")
+        except (TypeError, ValueError) as exc:
+            logger.warning("Atlas HTTP request payload not JSON-serializable (%s %s): %s", method, url, exc)
+            return None
         headers["Content-Type"] = "application/json"
 
     req = url_request.Request(url=url, data=data_bytes, headers=headers, method=method)
@@ -2099,13 +2126,24 @@ def run_price_shock_readonly(
             }
         scenario_key = scenario
         scenario_title = str(preset["title_zh"])
-        req_payload = dict(preset["payload"])
+        req_payload = json.loads(json.dumps(preset["payload"]))
     elif isinstance(scenario, dict):
         scenario_key = str(scenario.get("scenario_label") or scenario.get("shock_mode") or "custom")
         scenario_title = str(scenario.get("scenario_label") or "自訂宏觀價格／關稅／匯率壓力情境")
-        req_payload = dict(scenario)
-        if req_payload.get("log_to_db") is None:
-            req_payload["log_to_db"] = False
+        try:
+            req_payload = json.loads(json.dumps(scenario))
+        except (TypeError, ValueError) as exc:
+            logger.warning("Atlas price-shock custom payload not JSON-serializable: %s", exc)
+            return {
+                "available": False,
+                "source_mode": "offline",
+                "scenario_key": scenario_key,
+                "scenario_title": scenario_title,
+                "parameters": {},
+                "summary": {},
+                "top_affected": [],
+                "caveat": f"自訂宏觀壓力情境參數無法序列化為 JSON：{exc}",
+            }
     else:
         return {
             "available": False,
@@ -2118,8 +2156,10 @@ def run_price_shock_readonly(
             "caveat": "scenario 參數必須為內建情境字串鍵值或請求字典。",
         }
 
-    if req_payload.get("log_to_db") is None:
-        req_payload["log_to_db"] = False
+    # 100% ZERO-WRITE 保護：與 compound-shock 一致，強制鎖死 log_to_db=False
+    req_payload["log_to_db"] = False
+    if not str(req_payload.get("scenario_label") or "").strip():
+        req_payload["scenario_label"] = scenario_title
 
     resp = _http_json_request(
         api_base_url,
@@ -2133,56 +2173,71 @@ def run_price_shock_readonly(
         and resp.get("status") == "success"
         and isinstance(resp.get("data"), dict)
     ):
-        data = resp["data"]
-        summary = dict(data.get("summary") or {})
-        raw_nodes = data.get("affected_nodes") or []
-        top_affected: List[Dict[str, Any]] = []
-        for node in raw_nodes:
-            if not isinstance(node, dict):
-                continue
-            escope = str(node.get("entity_scope") or "CONSOLIDATED").upper()
-            if escope == "INTERNAL_DIVISION":
-                continue
-            pt_val = (
-                node.get("pass_through_rate_pct")
-                if node.get("pass_through_rate_pct") is not None
-                else node.get("pass_through_rate")
-            )
-            pt_float = _safe_float(pt_val)
-            rerating = node.get("valuation_rerating")
-            top_affected.append(
-                {
-                    "node_id": node.get("node_id"),
-                    "name_zh": node.get("name_zh") or node.get("node_id"),
-                    "ticker": node.get("ticker") or "-",
-                    "layer_id": node.get("layer_id"),
-                    "headquarters_country": node.get("headquarters_country"),
-                    "entity_scope": escope,
-                    "gm_delta_bps": _safe_float(node.get("gm_delta_bps")),
-                    "om_delta_bps": _safe_float(node.get("om_delta_bps")),
-                    "ebit_impact_bil": _safe_float(node.get("ebit_impact_bil")),
-                    "pass_through_rate": pt_float,
-                    "pass_through_rate_pct": pt_float,
-                    "deep_loss_ratio_dilution": bool(node.get("deep_loss_ratio_dilution")),
-                    "valuation_rerating": dict(rerating) if isinstance(rerating, dict) else {},
-                }
-            )
-            if len(top_affected) >= max(int(top_n), 1):
-                break
+        try:
+            data = resp["data"]
+            raw_sum_obj = data.get("summary")
+            if not isinstance(raw_sum_obj, dict):
+                raise ValueError("price-shock response data.summary is not a dict")
+            raw_nodes_obj = data.get("affected_nodes")
+            if raw_nodes_obj is not None and not isinstance(raw_nodes_obj, list):
+                raise ValueError("price-shock response data.affected_nodes is not a list")
+            summary = dict(raw_sum_obj)
+            raw_nodes = raw_nodes_obj or []
+            top_affected: List[Dict[str, Any]] = []
+            max_top = max(_safe_int(top_n, 12), 1)
+            for node in raw_nodes:
+                if not isinstance(node, dict):
+                    continue
+                escope = str(node.get("entity_scope") or "CONSOLIDATED").upper()
+                if escope == "INTERNAL_DIVISION":
+                    continue
+                pt_val = (
+                    node.get("pass_through_rate_pct")
+                    if node.get("pass_through_rate_pct") is not None
+                    else node.get("pass_through_rate")
+                )
+                pt_float = _safe_float(pt_val)
+                rerating = node.get("valuation_rerating")
+                top_affected.append(
+                    {
+                        "node_id": node.get("node_id"),
+                        "name_zh": node.get("name_zh") or node.get("node_id"),
+                        "ticker": node.get("ticker") or "-",
+                        "layer_id": node.get("layer_id"),
+                        "headquarters_country": node.get("headquarters_country"),
+                        "entity_scope": escope,
+                        "gm_delta_bps": _safe_float(node.get("gm_delta_bps")),
+                        "om_delta_bps": _safe_float(node.get("om_delta_bps")),
+                        "ebit_impact_bil": _safe_float(node.get("ebit_impact_bil")),
+                        "pass_through_rate": pt_float,
+                        "pass_through_rate_pct": pt_float,
+                        "deep_loss_ratio_dilution": bool(node.get("deep_loss_ratio_dilution")),
+                        "valuation_rerating": dict(rerating) if isinstance(rerating, dict) else {},
+                    }
+                )
+                if len(top_affected) >= max_top:
+                    break
 
-        return {
-            "available": True,
-            "source_mode": "http_live",
-            "scenario_key": scenario_key,
-            "scenario_title": scenario_title,
-            "parameters": data.get("parameters") or req_payload,
-            "summary": summary,
-            "top_affected": top_affected,
-            "caveat": (
-                summary.get("methodology_note")
-                or "嚴格唯讀參考：Atlas Leontief 成本傳導與衝擊後隱含 P/E 重評模擬（一階靜態產量口徑）。"
-            ),
-        }
+            params_out = (
+                data.get("parameters")
+                if isinstance(data.get("parameters"), dict)
+                else req_payload
+            )
+            return {
+                "available": True,
+                "source_mode": "http_live",
+                "scenario_key": scenario_key,
+                "scenario_title": scenario_title,
+                "parameters": params_out,
+                "summary": summary,
+                "top_affected": top_affected,
+                "caveat": (
+                    summary.get("methodology_note")
+                    or "嚴格唯讀參考：Atlas Leontief 成本傳導與衝擊後隱含 P/E 重評模擬（一階靜態產量口徑）。"
+                ),
+            }
+        except Exception as exc:
+            logger.warning("Atlas price-shock HTTP payload malformed, degrading offline: %s", exc)
 
     return {
         "available": False,
@@ -2222,27 +2277,31 @@ def _classify_capex_regime_code(growth_pct: Optional[float]) -> str:
 
 
 def _compute_strict_4q_ttm_capex(q_rows_desc: Sequence[Dict[str, Any]]) -> Optional[float]:
-    """嚴格計算連續 4 季（首尾 240~335 天、相鄰 55~125 天）GAAP TTM CapEx ($B)，與 Atlas 1:1 一致。"""
-    dated: List[Tuple[datetime, float]] = []
-    for qr in q_rows_desc:
-        cap_f = _safe_float(qr.get("capex_usd_bil"))
-        if cap_f is None or cap_f < 0.0:
-            continue
-        dt = _parse_iso_date_safe(qr.get("period_end"))
-        if dt is not None:
-            dated.append((dt, cap_f))
-
-    if len(dated) < 4:
+    """
+    嚴格計算以最新季 (index 0) 為錨點之連續 4 季（首尾 240~335 天、相鄰 55~125 天）GAAP TTM CapEx ($B)，
+    絕不向後滑動至過期視窗，確保與 Atlas 1:1 跨期口徑一致。
+    """
+    if not isinstance(q_rows_desc, (list, tuple)) or len(q_rows_desc) < 4:
         return None
 
-    for start in range(len(dated) - 3):
-        window = dated[start : start + 4]
-        span_days = (window[0][0] - window[3][0]).days
-        if 240 <= span_days <= 335:
-            gaps_ok = all(55 <= (window[i][0] - window[i + 1][0]).days <= 125 for i in range(3))
-            if gaps_ok:
-                return round(sum(w[1] for w in window), 4)
-    return None
+    window: List[Tuple[datetime, float]] = []
+    for qr in q_rows_desc[:4]:
+        if not isinstance(qr, dict):
+            return None
+        cap_f = _safe_float(qr.get("capex_usd_bil"))
+        if cap_f is None or cap_f < 0.0:
+            return None
+        dt = _parse_iso_date_safe(qr.get("period_end"))
+        if dt is None:
+            return None
+        window.append((dt, cap_f))
+
+    span_days = (window[0][0] - window[3][0]).days
+    if not (240 <= span_days <= 335):
+        return None
+    if not all(55 <= (window[i][0] - window[i + 1][0]).days <= 125 for i in range(3)):
+        return None
+    return round(sum(w[1] for w in window), 4)
 
 
 def _find_matched_yoy_capex_pair(
@@ -2282,40 +2341,46 @@ def _find_matched_yoy_capex_pair(
 
 
 def _normalize_capex_cohort_summary(raw: Dict[str, Any]) -> Dict[str, Any]:
+    if not isinstance(raw, dict):
+        raw = {}
     regime = str(raw.get("cohort_pulse_regime") or "INSUFFICIENT_CAPEX_DATA")
     members_norm: List[Dict[str, Any]] = []
-    for m in raw.get("members") or []:
-        if not isinstance(m, dict):
-            continue
-        m_reg = str(m.get("capex_pulse_regime") or "INSUFFICIENT_CAPEX_DATA")
-        members_norm.append(
-            {
-                "node_id": str(m.get("node_id") or ""),
-                "name_zh": m.get("name_zh") or m.get("node_id") or "",
-                "ticker": m.get("ticker") or "-",
-                "latest_quarter_label": m.get("latest_quarter_label"),
-                "capex_latest_usd_bil": _safe_float(m.get("capex_latest_usd_bil")),
-                "ttm_capex_usd_bil": _safe_float(m.get("ttm_capex_usd_bil")),
-                "capex_yoy_pct": _safe_float(m.get("capex_yoy_pct")),
-                "capex_intensity_pct": _safe_float(m.get("capex_intensity_pct")),
-                "capex_pulse_regime": m_reg,
-                "capex_pulse_regime_zh": CAPEX_PULSE_REGIME_ZH.get(m_reg, m_reg),
-            }
-        )
+    raw_members = raw.get("members")
+    if isinstance(raw_members, list):
+        for m in raw_members:
+            if not isinstance(m, dict):
+                continue
+            m_reg = str(m.get("capex_pulse_regime") or "INSUFFICIENT_CAPEX_DATA")
+            members_norm.append(
+                {
+                    "node_id": str(m.get("node_id") or ""),
+                    "name_zh": m.get("name_zh") or m.get("node_id") or "",
+                    "ticker": m.get("ticker") or "-",
+                    "latest_quarter_label": m.get("latest_quarter_label"),
+                    "capex_latest_usd_bil": _safe_float(m.get("capex_latest_usd_bil")),
+                    "ttm_capex_usd_bil": _safe_float(m.get("ttm_capex_usd_bil")),
+                    "capex_yoy_pct": _safe_float(m.get("capex_yoy_pct")),
+                    "capex_intensity_pct": _safe_float(m.get("capex_intensity_pct")),
+                    "capex_pulse_regime": m_reg,
+                    "capex_pulse_regime_zh": CAPEX_PULSE_REGIME_ZH.get(m_reg, m_reg),
+                }
+            )
+    parsed_mc = _safe_opt_int(raw.get("member_count"))
+    eff_member_count = parsed_mc if (parsed_mc is not None and parsed_mc > 0) else len(members_norm)
     return {
         "cohort_id": str(raw.get("cohort_id") or ""),
         "title_zh": str(raw.get("title_zh") or raw.get("cohort_id") or ""),
-        "member_count": int(raw.get("member_count") or len(members_norm)),
+        "member_count": eff_member_count,
         "dedup_note": str(raw.get("dedup_note") or ""),
         "latest_quarter_label": raw.get("latest_quarter_label"),
         "latest_quarter_total_capex_usd_bil": _safe_float(
             raw.get("latest_quarter_total_capex_usd_bil")
         ),
-        "latest_quarter_covered_count": int(raw.get("latest_quarter_covered_count") or 0),
+        "latest_quarter_covered_count": _safe_int(raw.get("latest_quarter_covered_count"), 0),
         "ttm_total_capex_usd_bil": _safe_float(raw.get("ttm_total_capex_usd_bil")),
-        "ttm_covered_count": int(raw.get("ttm_covered_count") or 0),
+        "ttm_covered_count": _safe_int(raw.get("ttm_covered_count"), 0),
         "weighted_yoy_pct": _safe_float(raw.get("weighted_yoy_pct")),
-        "yoy_covered_count": int(raw.get("yoy_covered_count") or 0),
+        "yoy_covered_count": _safe_int(raw.get("yoy_covered_count"), 0),
         "weighted_capex_intensity_pct": _safe_float(raw.get("weighted_capex_intensity_pct")),
         "cohort_pulse_regime": regime,
         "cohort_pulse_regime_zh": CAPEX_PULSE_REGIME_ZH.get(regime, regime),
@@ -2539,7 +2604,7 @@ def _build_capex_pulse_from_sqlite_readonly(db_path: str) -> Optional[Dict[str, 
             "fab_memory_capex_anchors": cohorts_by_id.get("FAB_MEMORY_CAPEX_ANCHORS"),
             "caveat": (
                 f"Atlas FastAPI 離線，改以 SQLite `mode=ro` 唯讀計算（基準日：{as_of_date}）；"
-                "嚴格依唯一母公司代號去重（005930.KS 僅計 COMP_SAMSUNG_FOUNDRY 一次）與連續 4 季 TTM 口徑。"
+                "嚴格依唯一母公司代號去重（005930.KS 僅計 COMP_SAMSUNG_FOUNDRY 一次）與最新季錨定連續 4 季 TTM 口徑。"
             ),
         }
     except Exception as exc:
@@ -2554,43 +2619,54 @@ def fetch_capex_pulse_readonly(
     db_path: str = DEFAULT_ATLAS_DB_PATH,
     timeout: float = DEFAULT_HTTP_TIMEOUT_SEC,
     allow_sqlite_fallback: bool = True,
+    prefer_http: bool = True,
 ) -> Dict[str, Any]:
     """
     Phase 9 唯讀季度 GAAP 資本支出脈衝抓取器：
-    1. 優先呼叫 GET /api/v1/capex/pulse (timeout=2.5s)
-    2. 離線時以 SQLite `mode=ro` 讀取 companies & company_quarterly_history（含舊版 Schema 偵測與 005930.KS 去重）
+    1. prefer_http=True 時優先呼叫 GET /api/v1/capex/pulse (timeout=2.5s)
+    2. 離線、HTTP 回應格式異常或 prefer_http=False 時，以 SQLite `mode=ro` 讀取 companies & company_quarterly_history（含舊版 Schema 偵測與 005930.KS 去重）
     3. 絕不拋出例外、絕不阻斷 Streamlit 渲染
     """
-    resp = _http_json_request(api_base_url, "/api/v1/capex/pulse", timeout=timeout)
-    if (
-        isinstance(resp, dict)
-        and resp.get("status") == "success"
-        and isinstance(resp.get("data"), dict)
-    ):
-        raw_cohorts = resp["data"].get("cohorts") or []
-        cohorts_by_id: Dict[str, Dict[str, Any]] = {}
-        for c in raw_cohorts:
-            if not isinstance(c, dict):
-                continue
-            cid = str(c.get("cohort_id") or "")
-            if cid in ("HYPERSCALERS_CSP", "FAB_MEMORY_CAPEX_ANCHORS"):
-                cohorts_by_id[cid] = _normalize_capex_cohort_summary(c)
-        if cohorts_by_id:
-            summary = resp.get("summary") or {}
-            as_of_date = summary.get("as_of_date") or "N/A"
-            return {
-                "available": True,
-                "source_mode": "http_live",
-                "source_label": "Atlas Live HTTP API (/api/v1/capex/pulse)",
-                "as_of_date": as_of_date,
-                "cohorts": cohorts_by_id,
-                "hyperscalers_csp": cohorts_by_id.get("HYPERSCALERS_CSP"),
-                "fab_memory_capex_anchors": cohorts_by_id.get("FAB_MEMORY_CAPEX_ANCHORS"),
-                "caveat": (
-                    summary.get("methodology_note")
-                    or "數據取自 Atlas Live API /api/v1/capex/pulse（唯一母公司去重，005930.KS 僅計一次）。"
-                ),
-            }
+    if prefer_http:
+        resp = _http_json_request(api_base_url, "/api/v1/capex/pulse", timeout=timeout)
+        if (
+            isinstance(resp, dict)
+            and resp.get("status") == "success"
+            and isinstance(resp.get("data"), dict)
+        ):
+            try:
+                raw_cohorts = resp["data"].get("cohorts")
+                if not isinstance(raw_cohorts, list):
+                    raise ValueError("capex/pulse response data.cohorts is not a list")
+                raw_summary = resp.get("summary")
+                if raw_summary is not None and not isinstance(raw_summary, dict):
+                    raise ValueError("capex/pulse response summary is not a dict")
+                summary = raw_summary if isinstance(raw_summary, dict) else {}
+
+                cohorts_by_id: Dict[str, Dict[str, Any]] = {}
+                for c in raw_cohorts:
+                    if not isinstance(c, dict):
+                        continue
+                    cid = str(c.get("cohort_id") or "")
+                    if cid in ("HYPERSCALERS_CSP", "FAB_MEMORY_CAPEX_ANCHORS"):
+                        cohorts_by_id[cid] = _normalize_capex_cohort_summary(c)
+                if cohorts_by_id:
+                    as_of_date = summary.get("as_of_date") or "N/A"
+                    return {
+                        "available": True,
+                        "source_mode": "http_live",
+                        "source_label": "Atlas Live HTTP API (/api/v1/capex/pulse)",
+                        "as_of_date": as_of_date,
+                        "cohorts": cohorts_by_id,
+                        "hyperscalers_csp": cohorts_by_id.get("HYPERSCALERS_CSP"),
+                        "fab_memory_capex_anchors": cohorts_by_id.get("FAB_MEMORY_CAPEX_ANCHORS"),
+                        "caveat": (
+                            summary.get("methodology_note")
+                            or "數據取自 Atlas Live API /api/v1/capex/pulse（唯一母公司去重，005930.KS 僅計一次）。"
+                        ),
+                    }
+            except Exception as exc:
+                logger.warning("Atlas CapEx pulse HTTP payload malformed, falling back to SQLite: %s", exc)
 
     if allow_sqlite_fallback:
         fb = _build_capex_pulse_from_sqlite_readonly(db_path)
@@ -2639,6 +2715,33 @@ def _is_direction_half_sample_consistent(
     return False
 
 
+def _dedup_top_by_ticker_pair(
+    rows_sorted: Sequence[Dict[str, Any]],
+    limit: int,
+) -> List[Dict[str, Any]]:
+    """依 (source_ticker, target_ticker) 去重（避免多事業部共用母公司代碼重複佔用 Top-N 名額），保留排序最前者。"""
+    seen_pairs: Set[Tuple[str, str]] = set()
+    out: List[Dict[str, Any]] = []
+    cap = max(limit, 1)
+    for item in rows_sorted:
+        src_tk = str(item.get("source_ticker") or "").strip().upper()
+        tgt_tk = str(item.get("target_ticker") or "").strip().upper()
+        if src_tk and src_tk != "-" and tgt_tk and tgt_tk != "-":
+            key = (src_tk, tgt_tk)
+        else:
+            key = (
+                str(item.get("source_node_id") or ""),
+                str(item.get("target_node_id") or ""),
+            )
+        if key in seen_pairs:
+            continue
+        seen_pairs.add(key)
+        out.append(item)
+        if len(out) >= cap:
+            break
+    return out
+
+
 def _extract_lead_lag_highlights_from_items(
     items: Sequence[Dict[str, Any]],
     raw_summary: Optional[Dict[str, Any]],
@@ -2646,6 +2749,13 @@ def _extract_lead_lag_highlights_from_items(
     top_n_divergences: int,
     strong_divergence_z_threshold: float,
 ) -> Optional[Dict[str, Any]]:
+    if not isinstance(items, (list, tuple)):
+        return None
+
+    z_threshold = _safe_float(strong_divergence_z_threshold)
+    if z_threshold is None:
+        z_threshold = 2.0
+
     tested_edges_count = 0
     unique_tested_pairs: Set[Tuple[str, str]] = set()
     unique_fdr_sig_pairs: Set[Tuple[str, str]] = set()
@@ -2704,20 +2814,24 @@ def _extract_lead_lag_highlights_from_items(
                 if sig_type == "UPSTREAM_LEADS":
                     best_lag = row.get("forward_best_lag_weeks")
                     cum_beta = _safe_float(row.get("forward_cum_beta"))
+                    dominant_direction_zh = "上游領先"
                 elif sig_type == "DOWNSTREAM_LEADS":
                     best_lag = row.get("reverse_best_lag_weeks")
                     cum_beta = _safe_float(row.get("reverse_cum_beta"))
+                    dominant_direction_zh = "下游領先"
                 else:
                     if q_rev is None or (q_fwd is not None and q_fwd <= q_rev):
                         best_lag = row.get("forward_best_lag_weeks")
                         cum_beta = _safe_float(row.get("forward_cum_beta"))
+                        dominant_direction_zh = "上游領先"
                     else:
                         best_lag = row.get("reverse_best_lag_weeks")
                         cum_beta = _safe_float(row.get("reverse_cum_beta"))
+                        dominant_direction_zh = "下游領先"
 
                 consistent_leads.append(
                     {
-                        "edge_id": int(row.get("edge_id") or 0),
+                        "edge_id": _safe_int(row.get("edge_id"), 0),
                         "source_node_id": str(row.get("source_node_id") or ""),
                         "target_node_id": str(row.get("target_node_id") or ""),
                         "source_name_zh": row.get("source_name_zh") or row.get("source_node_id") or "",
@@ -2726,24 +2840,17 @@ def _extract_lead_lag_highlights_from_items(
                         "target_ticker": row.get("target_ticker") or "-",
                         "signal_type": sig_type,
                         "signal_type_zh": LEAD_LAG_SIGNAL_ZH.get(sig_type, sig_type),
+                        "dominant_direction_zh": dominant_direction_zh,
                         "flow_channel": row.get("flow_channel"),
                         "is_cross_border": bool(row.get("is_cross_border")),
                         "both_standalone": bool(row.get("both_standalone")),
                         "min_qvalue": min_q,
                         "forward_fdr_qvalue": q_fwd,
                         "reverse_fdr_qvalue": q_rev,
-                        "best_lag_weeks": int(best_lag) if best_lag is not None else None,
+                        "best_lag_weeks": _safe_opt_int(best_lag),
                         "cum_beta": cum_beta,
-                        "forward_best_lag_weeks": (
-                            int(row["forward_best_lag_weeks"])
-                            if row.get("forward_best_lag_weeks") is not None
-                            else None
-                        ),
-                        "reverse_best_lag_weeks": (
-                            int(row["reverse_best_lag_weeks"])
-                            if row.get("reverse_best_lag_weeks") is not None
-                            else None
-                        ),
+                        "forward_best_lag_weeks": _safe_opt_int(row.get("forward_best_lag_weeks")),
+                        "reverse_best_lag_weeks": _safe_opt_int(row.get("reverse_best_lag_weeks")),
                         "forward_cum_beta": _safe_float(row.get("forward_cum_beta")),
                         "reverse_cum_beta": _safe_float(row.get("reverse_cum_beta")),
                         "direction_half_sample_consistent": True,
@@ -2753,12 +2860,12 @@ def _extract_lead_lag_highlights_from_items(
         if (
             excl_reason is None
             and max_z is not None
-            and max_z >= float(strong_divergence_z_threshold)
+            and max_z >= z_threshold
         ):
             div_status = str(row.get("divergence_status") or "ALIGNED")
             strong_divergences.append(
                 {
-                    "edge_id": int(row.get("edge_id") or 0),
+                    "edge_id": _safe_int(row.get("edge_id"), 0),
                     "source_node_id": str(row.get("source_node_id") or ""),
                     "target_node_id": str(row.get("target_node_id") or ""),
                     "source_name_zh": row.get("source_name_zh") or row.get("source_node_id") or "",
@@ -2779,29 +2886,17 @@ def _extract_lead_lag_highlights_from_items(
             )
 
     rs = raw_summary if isinstance(raw_summary, dict) else {}
-    eff_tested = int(
-        rs.get("tested_edges_count")
-        if rs.get("tested_edges_count") is not None
-        else tested_edges_count
-    )
+    rs_tested = _safe_opt_int(rs.get("tested_edges_count"))
+    eff_tested = rs_tested if rs_tested is not None else tested_edges_count
     if eff_tested <= 0:
         return None
 
-    eff_unique_tested = int(
-        rs.get("unique_tested_ticker_pairs")
-        if rs.get("unique_tested_ticker_pairs") is not None
-        else len(unique_tested_pairs)
-    )
-    eff_fdr_sig = int(
-        rs.get("fdr_significant_count")
-        if rs.get("fdr_significant_count") is not None
-        else fdr_significant_count
-    )
-    eff_unique_fdr_sig = int(
-        rs.get("unique_fdr_significant_pairs")
-        if rs.get("unique_fdr_significant_pairs") is not None
-        else len(unique_fdr_sig_pairs)
-    )
+    rs_unique_tested = _safe_opt_int(rs.get("unique_tested_ticker_pairs"))
+    eff_unique_tested = rs_unique_tested if rs_unique_tested is not None else len(unique_tested_pairs)
+    rs_fdr_sig = _safe_opt_int(rs.get("fdr_significant_count"))
+    eff_fdr_sig = rs_fdr_sig if rs_fdr_sig is not None else fdr_significant_count
+    rs_unique_fdr_sig = _safe_opt_int(rs.get("unique_fdr_significant_pairs"))
+    eff_unique_fdr_sig = rs_unique_fdr_sig if rs_unique_fdr_sig is not None else len(unique_fdr_sig_pairs)
     eff_fdr_rate = _safe_float(rs.get("fdr_significant_rate_pct"))
     if eff_fdr_rate is None:
         eff_fdr_rate = round((100.0 * eff_fdr_sig) / eff_tested, 2)
@@ -2813,22 +2908,23 @@ def _extract_lead_lag_highlights_from_items(
     )
 
     sig_counts = rs.get("signal_counts")
-    if isinstance(sig_counts, dict) and sig_counts.get("SYNCHRONOUS_EFFICIENT") is not None:
-        eff_sync_cnt = int(sig_counts.get("SYNCHRONOUS_EFFICIENT") or 0)
-    else:
-        eff_sync_cnt = synchronous_count
+    rs_sync_cnt = (
+        _safe_opt_int(sig_counts.get("SYNCHRONOUS_EFFICIENT"))
+        if isinstance(sig_counts, dict)
+        else None
+    )
+    eff_sync_cnt = rs_sync_cnt if rs_sync_cnt is not None else synchronous_count
     synchronous_rate_pct = round((100.0 * eff_sync_cnt) / eff_tested, 2)
 
     eff_adf_rate = _safe_float(rs.get("adf_stationary_edge_rate_pct"))
     if eff_adf_rate is None:
         eff_adf_rate = round((100.0 * both_adf_stationary_count) / eff_tested, 2)
 
-    eff_consistent_cnt = int(
-        rs.get("half_sample_consistent_significant_count")
-        if rs.get("half_sample_consistent_significant_count") is not None
-        else half_sample_consistent_sig_count
+    rs_consistent_cnt = _safe_opt_int(rs.get("half_sample_consistent_significant_count"))
+    eff_consistent_cnt = (
+        rs_consistent_cnt if rs_consistent_cnt is not None else half_sample_consistent_sig_count
     )
-    as_of_date = rs.get("as_of_date") or (max(as_of_dates) if as_of_dates else "N/A")
+    as_of_date = str(rs.get("as_of_date") or "").strip() or (max(as_of_dates) if as_of_dates else "N/A")
 
     consistent_leads.sort(
         key=lambda x: (
@@ -2843,6 +2939,9 @@ def _extract_lead_lag_highlights_from_items(
             int(x["edge_id"]),
         )
     )
+
+    top_leads_dedup = _dedup_top_by_ticker_pair(consistent_leads, _safe_int(top_n_leads, 5))
+    top_divs_dedup = _dedup_top_by_ticker_pair(strong_divergences, _safe_int(top_n_divergences, 5))
 
     return {
         "summary": {
@@ -2859,8 +2958,8 @@ def _extract_lead_lag_highlights_from_items(
             "adf_stationary_edge_rate_pct": eff_adf_rate,
             "as_of_date": as_of_date,
         },
-        "top_consistent_leads": consistent_leads[: max(int(top_n_leads), 1)],
-        "top_strong_divergences": strong_divergences[: max(int(top_n_divergences), 1)],
+        "top_consistent_leads": top_leads_dedup,
+        "top_strong_divergences": top_divs_dedup,
     }
 
 
@@ -2969,36 +3068,44 @@ def fetch_lead_lag_highlights_readonly(
     top_n_leads: int = 5,
     top_n_divergences: int = 5,
     strong_divergence_z_threshold: float = 2.0,
+    prefer_http: bool = True,
 ) -> Dict[str, Any]:
     """
     Phase 8 唯讀實證股價 Lead-Lag 與強烈殘差背離摘要抓取器：
-    1. 優先呼叫 GET /api/v1/econometrics/lead-lag (timeout=2.5s)
-    2. 離線時以 SQLite `mode=ro` 讀取 `edge_lead_lag_stats`（舊版無此表時優雅回傳 available=False）
+    1. prefer_http=True 時優先呼叫 GET /api/v1/econometrics/lead-lag (timeout=2.5s)
+    2. 離線、HTTP 回應格式異常或 prefer_http=False 時以 SQLite `mode=ro` 讀取 `edge_lead_lag_stats`（舊版無此表時優雅回傳 available=False）
     3. 強制附帶研究限定警語（「僅供實證研究與背離監測參考，非自動交易訊號」）
     """
-    resp = _http_json_request(api_base_url, "/api/v1/econometrics/lead-lag", timeout=timeout)
-    if (
-        isinstance(resp, dict)
-        and resp.get("status") == "success"
-        and isinstance(resp.get("data"), list)
-    ):
-        extracted = _extract_lead_lag_highlights_from_items(
-            items=resp.get("data") or [],
-            raw_summary=resp.get("summary") if isinstance(resp.get("summary"), dict) else None,
-            top_n_leads=top_n_leads,
-            top_n_divergences=top_n_divergences,
-            strong_divergence_z_threshold=strong_divergence_z_threshold,
-        )
-        if extracted is not None:
-            return {
-                "available": True,
-                "source_mode": "http_live",
-                "source_label": "Atlas Live HTTP API (/api/v1/econometrics/lead-lag)",
-                "summary": extracted["summary"],
-                "top_consistent_leads": extracted["top_consistent_leads"],
-                "top_strong_divergences": extracted["top_strong_divergences"],
-                "caveat": LEAD_LAG_RESEARCH_CAVEAT,
-            }
+    if prefer_http:
+        resp = _http_json_request(api_base_url, "/api/v1/econometrics/lead-lag", timeout=timeout)
+        if (
+            isinstance(resp, dict)
+            and resp.get("status") == "success"
+            and isinstance(resp.get("data"), list)
+        ):
+            try:
+                raw_sum = resp.get("summary")
+                if raw_sum is not None and not isinstance(raw_sum, dict):
+                    raise ValueError("lead-lag response summary is not a dict")
+                extracted = _extract_lead_lag_highlights_from_items(
+                    items=resp.get("data") or [],
+                    raw_summary=raw_sum if isinstance(raw_sum, dict) else None,
+                    top_n_leads=top_n_leads,
+                    top_n_divergences=top_n_divergences,
+                    strong_divergence_z_threshold=strong_divergence_z_threshold,
+                )
+                if extracted is not None:
+                    return {
+                        "available": True,
+                        "source_mode": "http_live",
+                        "source_label": "Atlas Live HTTP API (/api/v1/econometrics/lead-lag)",
+                        "summary": extracted["summary"],
+                        "top_consistent_leads": extracted["top_consistent_leads"],
+                        "top_strong_divergences": extracted["top_strong_divergences"],
+                        "caveat": LEAD_LAG_RESEARCH_CAVEAT,
+                    }
+            except Exception as exc:
+                logger.warning("Atlas Lead-Lag HTTP payload malformed, falling back to SQLite: %s", exc)
 
     if allow_sqlite_fallback:
         fb = _build_lead_lag_highlights_from_sqlite_readonly(
@@ -3056,7 +3163,20 @@ def run_compound_shock_readonly(
     elif isinstance(scenario, dict):
         scenario_key = str(scenario.get("scenario_label") or "custom_compound_shock")
         scenario_title = str(scenario.get("scenario_label") or "自訂複合量價衝擊情境")
-        req_payload = json.loads(json.dumps(scenario))
+        try:
+            req_payload = json.loads(json.dumps(scenario))
+        except (TypeError, ValueError) as exc:
+            logger.warning("Atlas compound-shock custom payload not JSON-serializable: %s", exc)
+            return {
+                "available": False,
+                "source_mode": "offline",
+                "scenario_key": scenario_key,
+                "scenario_title": scenario_title,
+                "parameters": {},
+                "summary": {},
+                "top_affected": [],
+                "caveat": f"自訂複合衝擊情境參數無法序列化為 JSON：{exc}",
+            }
     else:
         return {
             "available": False,
@@ -3086,81 +3206,96 @@ def run_compound_shock_readonly(
         and resp.get("status") == "success"
         and isinstance(resp.get("data"), dict)
     ):
-        data = resp["data"]
-        raw_sum = dict(data.get("summary") or {})
-        summary = {
-            **raw_sum,
-            "affected_count": int(raw_sum.get("affected_count") or 0),
-            "qty_affected_count": int(raw_sum.get("qty_affected_count") or 0),
-            "price_affected_count": int(raw_sum.get("price_affected_count") or 0),
-            "dual_hit_count": int(raw_sum.get("dual_hit_count") or 0),
-            "qty_total_ebit_impact_bil": _safe_float(raw_sum.get("qty_total_ebit_impact_bil")),
-            "price_standalone_ebit_impact_bil": _safe_float(
-                raw_sum.get("price_standalone_ebit_impact_bil")
-            ),
-            "price_surviving_ebit_impact_bil": _safe_float(
-                raw_sum.get("price_surviving_ebit_impact_bil")
-            ),
-            "interaction_overlap_adjustment_bil": _safe_float(
-                raw_sum.get("interaction_overlap_adjustment_bil")
-            ),
-            "compound_total_ebit_impact_bil": _safe_float(
-                raw_sum.get("compound_total_ebit_impact_bil")
-            ),
-            "max_margin_compression_bps": _safe_float(raw_sum.get("max_margin_compression_bps")),
-            "turned_negative_count": int(raw_sum.get("turned_negative_count") or 0),
-            "near_zero_earnings_count": int(raw_sum.get("near_zero_earnings_count") or 0),
-        }
+        try:
+            data = resp["data"]
+            raw_sum_obj = data.get("summary")
+            if not isinstance(raw_sum_obj, dict):
+                raise ValueError("compound-shock response data.summary is not a dict")
+            raw_nodes_obj = data.get("affected_nodes")
+            if raw_nodes_obj is not None and not isinstance(raw_nodes_obj, list):
+                raise ValueError("compound-shock response data.affected_nodes is not a list")
+            raw_sum = dict(raw_sum_obj)
+            summary = {
+                **raw_sum,
+                "affected_count": _safe_int(raw_sum.get("affected_count"), 0),
+                "qty_affected_count": _safe_int(raw_sum.get("qty_affected_count"), 0),
+                "price_affected_count": _safe_int(raw_sum.get("price_affected_count"), 0),
+                "dual_hit_count": _safe_int(raw_sum.get("dual_hit_count"), 0),
+                "qty_total_ebit_impact_bil": _safe_float(raw_sum.get("qty_total_ebit_impact_bil")),
+                "price_standalone_ebit_impact_bil": _safe_float(
+                    raw_sum.get("price_standalone_ebit_impact_bil")
+                ),
+                "price_surviving_ebit_impact_bil": _safe_float(
+                    raw_sum.get("price_surviving_ebit_impact_bil")
+                ),
+                "interaction_overlap_adjustment_bil": _safe_float(
+                    raw_sum.get("interaction_overlap_adjustment_bil")
+                ),
+                "compound_total_ebit_impact_bil": _safe_float(
+                    raw_sum.get("compound_total_ebit_impact_bil")
+                ),
+                "max_margin_compression_bps": _safe_float(raw_sum.get("max_margin_compression_bps")),
+                "turned_negative_count": _safe_int(raw_sum.get("turned_negative_count"), 0),
+                "near_zero_earnings_count": _safe_int(raw_sum.get("near_zero_earnings_count"), 0),
+            }
 
-        top_affected: List[Dict[str, Any]] = []
-        for node in data.get("affected_nodes") or []:
-            if not isinstance(node, dict):
-                continue
-            escope = str(node.get("entity_scope") or "CONSOLIDATED").upper()
-            if escope == "INTERNAL_DIVISION":
-                continue
-            qty_ebit = _safe_float(node.get("qty_ebit_impact_bil"))
-            price_surv_ebit = _safe_float(node.get("price_ebit_impact_surviving_bil"))
-            overlap_adj = _safe_float(node.get("interaction_overlap_adjustment_bil"))
-            comp_ebit = _safe_float(node.get("compound_ebit_impact_bil"))
-            rerating = node.get("valuation_rerating")
-            top_affected.append(
-                {
-                    "node_id": node.get("node_id"),
-                    "name_zh": node.get("name_zh") or node.get("node_id"),
-                    "ticker": node.get("ticker") or "-",
-                    "layer_id": node.get("layer_id"),
-                    "headquarters_country": node.get("headquarters_country"),
-                    "entity_scope": escope,
-                    "qty_severity_pct": _safe_float(node.get("qty_severity_pct")),
-                    "qty_ebit": qty_ebit,
-                    "qty_ebit_impact_bil": qty_ebit,
-                    "price_surviving_ebit": price_surv_ebit,
-                    "price_ebit_impact_surviving_bil": price_surv_ebit,
-                    "interaction_overlap_adjustment_bil": overlap_adj,
-                    "compound_ebit": comp_ebit,
-                    "compound_ebit_impact_bil": comp_ebit,
-                    "gm_delta_bps": _safe_float(node.get("gm_delta_bps")),
-                    "om_delta_bps": _safe_float(node.get("om_delta_bps")),
-                    "valuation_rerating": dict(rerating) if isinstance(rerating, dict) else {},
-                }
+            top_affected: List[Dict[str, Any]] = []
+            max_top = max(_safe_int(top_n, 10), 1)
+            for node in raw_nodes_obj or []:
+                if not isinstance(node, dict):
+                    continue
+                escope = str(node.get("entity_scope") or "CONSOLIDATED").upper()
+                if escope == "INTERNAL_DIVISION":
+                    continue
+                qty_ebit = _safe_float(node.get("qty_ebit_impact_bil"))
+                price_surv_ebit = _safe_float(node.get("price_ebit_impact_surviving_bil"))
+                overlap_adj = _safe_float(node.get("interaction_overlap_adjustment_bil"))
+                comp_ebit = _safe_float(node.get("compound_ebit_impact_bil"))
+                rerating = node.get("valuation_rerating")
+                top_affected.append(
+                    {
+                        "node_id": node.get("node_id"),
+                        "name_zh": node.get("name_zh") or node.get("node_id"),
+                        "ticker": node.get("ticker") or "-",
+                        "layer_id": node.get("layer_id"),
+                        "headquarters_country": node.get("headquarters_country"),
+                        "entity_scope": escope,
+                        "qty_severity_pct": _safe_float(node.get("qty_severity_pct")),
+                        "qty_ebit": qty_ebit,
+                        "qty_ebit_impact_bil": qty_ebit,
+                        "price_surviving_ebit": price_surv_ebit,
+                        "price_ebit_impact_surviving_bil": price_surv_ebit,
+                        "interaction_overlap_adjustment_bil": overlap_adj,
+                        "compound_ebit": comp_ebit,
+                        "compound_ebit_impact_bil": comp_ebit,
+                        "gm_delta_bps": _safe_float(node.get("gm_delta_bps")),
+                        "om_delta_bps": _safe_float(node.get("om_delta_bps")),
+                        "valuation_rerating": dict(rerating) if isinstance(rerating, dict) else {},
+                    }
+                )
+                if len(top_affected) >= max_top:
+                    break
+
+            params_out = (
+                data.get("parameters")
+                if isinstance(data.get("parameters"), dict)
+                else req_payload
             )
-            if len(top_affected) >= max(int(top_n), 1):
-                break
-
-        return {
-            "available": True,
-            "source_mode": "http_live",
-            "scenario_key": scenario_key,
-            "scenario_title": scenario_title,
-            "parameters": data.get("parameters") or req_payload,
-            "summary": summary,
-            "top_affected": top_affected,
-            "caveat": (
-                raw_sum.get("methodology_note")
-                or "嚴格唯讀零寫入 (log_to_db=False)：Atlas 非重疊正交複合『量 × 價』衝擊拆解與衝擊後隱含 P/E 重評。"
-            ),
-        }
+            return {
+                "available": True,
+                "source_mode": "http_live",
+                "scenario_key": scenario_key,
+                "scenario_title": scenario_title,
+                "parameters": params_out,
+                "summary": summary,
+                "top_affected": top_affected,
+                "caveat": (
+                    raw_sum.get("methodology_note")
+                    or "嚴格唯讀零寫入 (log_to_db=False)：Atlas 非重疊正交複合『量 × 價』衝擊拆解與衝擊後隱含 P/E 重評。"
+                ),
+            }
+        except Exception as exc:
+            logger.warning("Atlas compound-shock HTTP payload malformed, degrading offline: %s", exc)
 
     return {
         "available": False,
@@ -3178,9 +3313,32 @@ def run_compound_shock_readonly(
 
 
 def _fmt_num(val: Optional[float], suffix: str = "", decimals: int = 1) -> str:
-    if val is None:
+    num = _safe_float(val)
+    if num is None:
         return "N/A"
-    return f"{val:.{decimals}f}{suffix}"
+    return f"{num:.{decimals}f}{suffix}"
+
+
+def _fmt_usd_bil(val: Any, decimals: int = 2) -> str:
+    """安全格式化十億美元金額；缺失或非有限值嚴格回傳 'N/A'（絕不產生 '$N/A'）。"""
+    num = _safe_float(val)
+    if num is None:
+        return "N/A"
+    if num < 0:
+        return f"-${abs(num):.{decimals}f}B"
+    return f"${num:.{decimals}f}B"
+
+
+def _format_capex_ttm_phrase(cohort: Dict[str, Any]) -> str:
+    """格式化 CapEx 群組 4Q TTM 摘要；若非全員連續覆蓋（如 3/4），明確附註 (3/4 家連續)。"""
+    ttm_str = _fmt_usd_bil(cohort.get("ttm_total_capex_usd_bil"), 2)
+    if ttm_str == "N/A":
+        return "4Q TTM N/A"
+    ttm_cov = _safe_opt_int(cohort.get("ttm_covered_count"))
+    mem_cnt = _safe_opt_int(cohort.get("member_count"))
+    if ttm_cov is not None and mem_cnt is not None and mem_cnt > 0 and ttm_cov < mem_cnt:
+        return f"4Q TTM {ttm_str} ({ttm_cov}/{mem_cnt} 家連續)"
+    return f"4Q TTM {ttm_str}"
 
 
 def _format_cycle_deltas(item: Dict[str, Any]) -> str:
@@ -3195,9 +3353,10 @@ def _format_cycle_deltas(item: Dict[str, Any]) -> str:
 
 
 def _fmt_signed_num(val: Optional[float], suffix: str = "", decimals: int = 1) -> str:
-    if val is None:
+    num = _safe_float(val)
+    if num is None:
         return "N/A"
-    return f"{val:+.{decimals}f}{suffix}"
+    return f"{num:+.{decimals}f}{suffix}"
 
 
 def format_briefing_markdown(
@@ -3240,7 +3399,7 @@ def format_briefing_markdown(
         for idx, bn in enumerate(bottlenecks, start=1):
             if is_ghosh:
                 lines.append(
-                    f"  {idx}. **{bn['name_zh']} (`{bn['ticker']}`)**：外溢附加價值損失 `${_fmt_num(bn.get('spillover_value_added_loss_bil'), 'B', 2)}` | "
+                    f"  {idx}. **{bn['name_zh']} (`{bn['ticker']}`)**：外溢附加價值損失 `{_fmt_usd_bil(bn.get('spillover_value_added_loss_bil'), 2)}` | "
                     f"波及下游 `{bn.get('downstream_affected_count', 0)}` 家 | Ghosh 乘數 `{_fmt_num(bn.get('ghosh_linear_multiplier'), 'x', 2)}`"
                 )
             else:
@@ -3331,25 +3490,26 @@ def format_briefing_markdown(
 
     # Phase 9 可選 AI 算力 CapEx 脈衝區段
     if isinstance(capex_pulse, dict) and capex_pulse.get("available"):
-        cohorts_map = capex_pulse.get("cohorts") or {}
+        raw_cohorts_map = capex_pulse.get("cohorts")
+        cohorts_map = raw_cohorts_map if isinstance(raw_cohorts_map, dict) else {}
         csp = capex_pulse.get("hyperscalers_csp") or cohorts_map.get("HYPERSCALERS_CSP")
         fab = capex_pulse.get("fab_memory_capex_anchors") or cohorts_map.get("FAB_MEMORY_CAPEX_ANCHORS")
         capex_parts: List[str] = []
         if isinstance(csp, dict):
             q_lbl = csp.get("latest_quarter_label") or "最新季"
             capex_parts.append(
-                f"雲端四巨頭 ({q_lbl}) 最新單季合計 `${_fmt_num(csp.get('latest_quarter_total_capex_usd_bil'), 'B', 2)}`"
+                f"雲端四巨頭 ({q_lbl}) 最新單季合計 `{_fmt_usd_bil(csp.get('latest_quarter_total_capex_usd_bil'), 2)}`"
                 f"（YoY `{_fmt_signed_num(csp.get('weighted_yoy_pct'), '%', 1)}`，"
-                f"4Q TTM `${_fmt_num(csp.get('ttm_total_capex_usd_bil'), 'B', 2)}`，"
+                f"`{_format_capex_ttm_phrase(csp)}`，"
                 f"強度 `{_fmt_num(csp.get('weighted_capex_intensity_pct'), '%', 1)}`，"
                 f"狀態 `{csp.get('cohort_pulse_regime_zh') or csp.get('cohort_pulse_regime', 'N/A')}`）"
             )
         if isinstance(fab, dict):
             q_lbl = fab.get("latest_quarter_label") or "最新季"
             capex_parts.append(
-                f"5 大晶圓/記憶體廠（`005930.KS` 去重，{q_lbl}）最新單季合計 `${_fmt_num(fab.get('latest_quarter_total_capex_usd_bil'), 'B', 2)}`"
+                f"5 大晶圓/記憶體廠（`005930.KS` 去重，{q_lbl}）最新單季合計 `{_fmt_usd_bil(fab.get('latest_quarter_total_capex_usd_bil'), 2)}`"
                 f"（YoY `{_fmt_signed_num(fab.get('weighted_yoy_pct'), '%', 1)}`，"
-                f"4Q TTM `${_fmt_num(fab.get('ttm_total_capex_usd_bil'), 'B', 2)}`，"
+                f"`{_format_capex_ttm_phrase(fab)}`，"
                 f"強度 `{_fmt_num(fab.get('weighted_capex_intensity_pct'), '%', 1)}`）"
             )
         if capex_parts:
@@ -3357,46 +3517,55 @@ def format_briefing_markdown(
 
     # Phase 8 可選實證股價 Lead-Lag 與強烈殘差背離區段（僅供研究，非交易訊號）
     if isinstance(lead_lag_highlights, dict) and lead_lag_highlights.get("available"):
-        ll_sum = lead_lag_highlights.get("summary") or {}
+        raw_ll_sum = lead_lag_highlights.get("summary")
+        ll_sum = raw_ll_sum if isinstance(raw_ll_sum, dict) else {}
         sync_pct = _safe_float(ll_sum.get("synchronous_rate_pct"))
         uniq_fdr_pct = _safe_float(ll_sum.get("unique_fdr_significant_rate_pct"))
         if uniq_fdr_pct is None:
-            u_tot = int(ll_sum.get("unique_tested_ticker_pairs") or 0)
-            u_sig = int(ll_sum.get("unique_fdr_significant_pairs") or 0)
+            u_tot = _safe_int(ll_sum.get("unique_tested_ticker_pairs"), 0)
+            u_sig = _safe_int(ll_sum.get("unique_fdr_significant_pairs"), 0)
             uniq_fdr_pct = round((100.0 * u_sig) / u_tot, 2) if u_tot > 0 else _safe_float(
                 ll_sum.get("fdr_significant_rate_pct")
             )
         adf_pct = _safe_float(ll_sum.get("adf_stationary_edge_rate_pct"))
         lines.append(
             f"- **實證股價 Lead-Lag 與強烈殘差背離（研究參考，非自動交易訊號）**："
-            f"已檢定 `{int(ll_sum.get('tested_edges_count') or 0)}` 條邊（`{int(ll_sum.get('unique_tested_ticker_pairs') or 0)}` 組獨立代碼對；"
+            f"已檢定 `{_safe_int(ll_sum.get('tested_edges_count'), 0)}` 條邊（`{_safe_int(ll_sum.get('unique_tested_ticker_pairs'), 0)}` 組獨立代碼對；"
             f"ADF 定態 `{_fmt_num(adf_pct, '%', 1)}`），其中效率市場同步比例達 `{_fmt_num(sync_pct, '%', 1)}`，"
             f"通過 BH-FDR (q<0.10) 顯著比例為 `{_fmt_num(uniq_fdr_pct, '%', 1)}` 獨立代碼對"
-            f"（`{int(ll_sum.get('unique_fdr_significant_pairs') or 0)}` 組 / `{int(ll_sum.get('fdr_significant_count') or 0)}` 條邊）。"
+            f"（`{_safe_int(ll_sum.get('unique_fdr_significant_pairs'), 0)}` 組 / `{_safe_int(ll_sum.get('fdr_significant_count'), 0)}` 條邊）。"
         )
-        top_leads = lead_lag_highlights.get("top_consistent_leads") or []
+        raw_top_leads = lead_lag_highlights.get("top_consistent_leads")
+        top_leads = raw_top_leads if isinstance(raw_top_leads, list) else []
         if top_leads:
             lead_parts: List[str] = []
             for ld in top_leads[:3]:
+                if not isinstance(ld, dict):
+                    continue
                 q_val = _safe_float(ld.get("min_qvalue"))
                 q_str = f"q={q_val:.4f}" if q_val is not None else "q=N/A"
-                lag_v = ld.get("best_lag_weeks")
+                lag_v = _safe_opt_int(ld.get("best_lag_weeks"))
                 lag_str = f"lag {lag_v}w" if lag_v is not None else ""
                 beta_v = _safe_float(ld.get("cum_beta"))
                 beta_str = f"Σβ={beta_v:+.2f}" if beta_v is not None else ""
                 metrics = ", ".join(p for p in (q_str, lag_str, beta_str) if p)
-                sig_zh = ld.get("signal_type_zh") or LEAD_LAG_SIGNAL_ZH.get(
-                    str(ld.get("signal_type") or ""), str(ld.get("signal_type") or "")
-                )
+                sig_code = str(ld.get("signal_type") or "")
+                sig_zh = ld.get("signal_type_zh") or LEAD_LAG_SIGNAL_ZH.get(sig_code, sig_code)
+                dom_zh = ld.get("dominant_direction_zh")
+                sig_label = f"{sig_zh}({dom_zh}主導)" if (sig_code == "BIDIRECTIONAL" and dom_zh) else sig_zh
                 lead_parts.append(
                     f"{ld.get('source_name_zh')}({ld.get('source_ticker', '-')})→"
-                    f"{ld.get('target_name_zh')}({ld.get('target_ticker', '-')}) [{sig_zh}, {metrics}]"
+                    f"{ld.get('target_name_zh')}({ld.get('target_ticker', '-')}) [{sig_label}, {metrics}]"
                 )
-            lines.append(f"  - **Top 3 穩健顯著領先邊（前後半樣本方向一致）**：{'、'.join(lead_parts)}")
-        top_divs = lead_lag_highlights.get("top_strong_divergences") or []
+            if lead_parts:
+                lines.append(f"  - **Top 3 穩健顯著領先邊（前後半樣本方向一致）**：{'、'.join(lead_parts)}")
+        raw_top_divs = lead_lag_highlights.get("top_strong_divergences")
+        top_divs = raw_top_divs if isinstance(raw_top_divs, list) else []
         if top_divs:
             div_parts: List[str] = []
             for dv in top_divs[:3]:
+                if not isinstance(dv, dict):
+                    continue
                 mz = _safe_float(dv.get("max_abs_zscore"))
                 div_zh = dv.get("divergence_status_zh") or DIVERGENCE_STATUS_ZH.get(
                     str(dv.get("divergence_status") or ""), str(dv.get("divergence_status") or "")
@@ -3406,7 +3575,8 @@ def format_briefing_markdown(
                     f"{dv.get('target_name_zh')}({dv.get('target_ticker', '-')}) "
                     f"[{div_zh}, max|Z|={_fmt_num(mz, '', 2)}]"
                 )
-            lines.append(f"  - **Top 3 強烈殘差背離（|Z| ≥ 2.0）**：{'、'.join(div_parts)}")
+            if div_parts:
+                lines.append(f"  - **Top 3 強烈殘差背離（|Z| ≥ 2.0）**：{'、'.join(div_parts)}")
         lines.append(f"  - **研究邊界聲明**：{lead_lag_highlights.get('caveat', LEAD_LAG_RESEARCH_CAVEAT)}")
 
     # 可選 X-Ray 區段

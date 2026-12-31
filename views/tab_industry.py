@@ -43,13 +43,13 @@ def _load_industry_atlas_briefing():
 
 
 @st.cache_data(ttl=300, show_spinner=False)
-def _load_industry_atlas_capex_pulse():
-    return fetch_capex_pulse_readonly()
+def _load_industry_atlas_capex_pulse(prefer_http: bool = True):
+    return fetch_capex_pulse_readonly(prefer_http=prefer_http)
 
 
 @st.cache_data(ttl=300, show_spinner=False)
-def _load_industry_atlas_lead_lag_highlights():
-    return fetch_lead_lag_highlights_readonly()
+def _load_industry_atlas_lead_lag_highlights(prefer_http: bool = True):
+    return fetch_lead_lag_highlights_readonly(prefer_http=prefer_http)
 
 
 def _safe_finite_num(val):
@@ -62,32 +62,60 @@ def _safe_finite_num(val):
     return f if math.isfinite(f) else None
 
 
+def _format_capex_ttm_delta(cohort: dict):
+    """格式化 CapEx 卡片之 4Q TTM 摘要；若未全員連續覆蓋（如 3/4），明確附註 (3/4 家連續)。"""
+    if not isinstance(cohort, dict):
+        return None
+    ttm_val = _safe_finite_num(cohort.get("ttm_total_capex_usd_bil"))
+    if ttm_val is None:
+        return None
+    base = f"4Q TTM ${ttm_val:,.2f}B"
+    ttm_cov = _safe_finite_num(cohort.get("ttm_covered_count"))
+    mem_cnt = _safe_finite_num(cohort.get("member_count"))
+    if ttm_cov is not None and mem_cnt is not None:
+        cov_i = int(round(ttm_cov))
+        mem_i = int(round(mem_cnt))
+        if mem_i > 0 and cov_i < mem_i:
+            return f"{base} ({cov_i}/{mem_i} 家連續)"
+    return base
+
+
 def _build_lead_lag_tables(lead_lag_highlights: dict):
     """將 Atlas Phase 8 Lead-Lag 與強烈殘差背離摘要轉為兩張唯讀展示用 DataFrame。"""
     if not isinstance(lead_lag_highlights, dict) or not lead_lag_highlights.get("available"):
         return pd.DataFrame(), pd.DataFrame()
 
+    raw_leads = lead_lag_highlights.get("top_consistent_leads")
     lead_rows = []
-    for item in (lead_lag_highlights.get("top_consistent_leads") or [])[:5]:
+    for item in (raw_leads if isinstance(raw_leads, list) else [])[:5]:
         if not isinstance(item, dict):
             continue
         q_v = _safe_finite_num(item.get("min_qvalue"))
-        lag_v = item.get("best_lag_weeks")
+        lag_num = _safe_finite_num(item.get("best_lag_weeks"))
         beta_v = _safe_finite_num(item.get("cum_beta"))
+        sig_code = str(item.get("signal_type") or "")
+        sig_zh = item.get("signal_type_zh") or sig_code or "-"
+        dom_dir = item.get("dominant_direction_zh")
+        dir_label = (
+            f"{sig_zh}（主導：{dom_dir}）"
+            if (sig_code == "BIDIRECTIONAL" and dom_dir)
+            else sig_zh
+        )
         lead_rows.append(
             {
                 "上游企業": f"{item.get('source_name_zh', '-')} ({item.get('source_ticker', '-')})",
                 "下游企業": f"{item.get('target_name_zh', '-')} ({item.get('target_ticker', '-')})",
-                "領先方向": item.get("signal_type_zh") or item.get("signal_type") or "-",
+                "領先方向": dir_label,
                 "最小 q 值": f"{q_v:.4f}" if q_v is not None else "N/A",
-                "最佳領先週": f"{int(lag_v)}w" if lag_v is not None else "N/A",
+                "最佳領先週": f"{int(round(lag_num))}w" if lag_num is not None else "N/A",
                 "累積 β": f"{beta_v:+.2f}" if beta_v is not None else "N/A",
                 "跨市場": "是" if item.get("is_cross_border") else "同市場",
             }
         )
 
+    raw_divs = lead_lag_highlights.get("top_strong_divergences")
     div_rows = []
-    for item in (lead_lag_highlights.get("top_strong_divergences") or [])[:5]:
+    for item in (raw_divs if isinstance(raw_divs, list) else [])[:5]:
         if not isinstance(item, dict):
             continue
         mz = _safe_finite_num(item.get("max_abs_zscore"))
@@ -738,12 +766,16 @@ def render(api_key: str):
 
     try:
         atlas_briefing = _load_industry_atlas_briefing()
+        atlas_prefer_http = (
+            isinstance(atlas_briefing, dict)
+            and atlas_briefing.get("source_mode") == "http_live"
+        )
         try:
-            atlas_capex_pulse = _load_industry_atlas_capex_pulse()
+            atlas_capex_pulse = _load_industry_atlas_capex_pulse(prefer_http=atlas_prefer_http)
         except Exception:
             atlas_capex_pulse = None
         try:
-            atlas_lead_lag = _load_industry_atlas_lead_lag_highlights()
+            atlas_lead_lag = _load_industry_atlas_lead_lag_highlights(prefer_http=atlas_prefer_http)
         except Exception:
             atlas_lead_lag = None
 
@@ -802,14 +834,14 @@ def render(api_key: str):
                         csp_q = csp_coh.get("latest_quarter_label") or "最新季"
                         csp_latest = _safe_finite_num(csp_coh.get("latest_quarter_total_capex_usd_bil"))
                         csp_yoy = _safe_finite_num(csp_coh.get("weighted_yoy_pct"))
-                        csp_ttm = _safe_finite_num(csp_coh.get("ttm_total_capex_usd_bil"))
+                        csp_ttm_label = _format_capex_ttm_delta(csp_coh)
                         csp_int = _safe_finite_num(csp_coh.get("weighted_capex_intensity_pct"))
                         csp_reg = csp_coh.get("cohort_pulse_regime_zh") or csp_coh.get("cohort_pulse_regime") or "-"
                         csp_delta_parts = []
                         if csp_yoy is not None:
                             csp_delta_parts.append(f"YoY {csp_yoy:+.1f}%")
-                        if csp_ttm is not None:
-                            csp_delta_parts.append(f"4Q TTM ${csp_ttm:,.2f}B")
+                        if csp_ttm_label is not None:
+                            csp_delta_parts.append(csp_ttm_label)
                         c_cx1.metric(
                             f"☁️ 雲端四巨頭單季 CapEx ({csp_q})",
                             f"${csp_latest:,.2f}B" if csp_latest is not None else "N/A",
@@ -824,14 +856,14 @@ def render(api_key: str):
                         fab_q = fab_coh.get("latest_quarter_label") or "最新季"
                         fab_latest = _safe_finite_num(fab_coh.get("latest_quarter_total_capex_usd_bil"))
                         fab_yoy = _safe_finite_num(fab_coh.get("weighted_yoy_pct"))
-                        fab_ttm = _safe_finite_num(fab_coh.get("ttm_total_capex_usd_bil"))
+                        fab_ttm_label = _format_capex_ttm_delta(fab_coh)
                         fab_int = _safe_finite_num(fab_coh.get("weighted_capex_intensity_pct"))
                         fab_reg = fab_coh.get("cohort_pulse_regime_zh") or fab_coh.get("cohort_pulse_regime") or "-"
                         fab_delta_parts = []
                         if fab_yoy is not None:
                             fab_delta_parts.append(f"YoY {fab_yoy:+.1f}%")
-                        if fab_ttm is not None:
-                            fab_delta_parts.append(f"4Q TTM ${fab_ttm:,.2f}B")
+                        if fab_ttm_label is not None:
+                            fab_delta_parts.append(fab_ttm_label)
                         c_cx2.metric(
                             f"🏭 5 大晶圓/記憶體廠單季 CapEx ({fab_q}，005930.KS 去重)",
                             f"${fab_latest:,.2f}B" if fab_latest is not None else "N/A",
@@ -872,13 +904,16 @@ def render(api_key: str):
                 expanded=False,
             ):
                 if isinstance(atlas_lead_lag, dict) and atlas_lead_lag.get("available"):
-                    ll_sum = atlas_lead_lag.get("summary") or {}
+                    raw_ll_sum = atlas_lead_lag.get("summary")
+                    ll_sum = raw_ll_sum if isinstance(raw_ll_sum, dict) else {}
                     sync_r = _safe_finite_num(ll_sum.get("synchronous_rate_pct"))
                     uniq_fdr_r = _safe_finite_num(ll_sum.get("unique_fdr_significant_rate_pct"))
                     adf_r = _safe_finite_num(ll_sum.get("adf_stationary_edge_rate_pct"))
+                    tested_n = int(round(_safe_finite_num(ll_sum.get("tested_edges_count")) or 0))
+                    uniq_pairs_n = int(round(_safe_finite_num(ll_sum.get("unique_tested_ticker_pairs")) or 0))
                     st.caption(
                         f"來源：`{atlas_lead_lag.get('source_label')}`｜基準日：`{ll_sum.get('as_of_date', 'N/A')}`｜"
-                        f"已檢定 `{int(ll_sum.get('tested_edges_count') or 0)}` 條邊（`{int(ll_sum.get('unique_tested_ticker_pairs') or 0)}` 組獨立代碼對）｜"
+                        f"已檢定 `{tested_n}` 條邊（`{uniq_pairs_n}` 組獨立代碼對）｜"
                         f"有效市場同步：`{f'{sync_r:.1f}%' if sync_r is not None else 'N/A'}`｜"
                         f"BH-FDR 顯著獨立對：`{f'{uniq_fdr_r:.1f}%' if uniq_fdr_r is not None else 'N/A'}`｜"
                         f"ADF 定態邊：`{f'{adf_r:.1f}%' if adf_r is not None else 'N/A'}`"

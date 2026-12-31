@@ -34,6 +34,7 @@ import plotly.graph_objects as go
 import plotly.figure_factory as ff
 import math
 import os
+from typing import Any
 
 from modules.ai_engine import generate_content_with_fallback
 from modules.atlas_client import (
@@ -74,6 +75,22 @@ def _safe_finite_float(val):
     except (TypeError, ValueError):
         return None
     return f if math.isfinite(f) else None
+
+
+def _safe_int_val(val: Any, default: int = 0) -> int:
+    """安全轉換為整數；None、布林、NaN、Inf 或非數值均回傳 default。"""
+    num = _safe_finite_float(val)
+    return int(round(num)) if num is not None else default
+
+
+def _format_signed_usd_bil(val: Any) -> str:
+    """格式化具正負號之十億美元金額（-$43.23B / +$0.65B / $0.00B / N/A），避免出現 $-X.XXB 或 $+X.XXB。"""
+    v = _safe_finite_float(val)
+    if v is None:
+        return "N/A"
+    if abs(v) < 0.005:
+        return "$0.00B"
+    return f"-${abs(v):,.2f}B" if v < 0 else f"+${v:,.2f}B"
 
 
 def _format_convergence_label(is_convergent) -> str:
@@ -134,11 +151,17 @@ def _format_implied_pe_cell(rerating: dict):
 
 
 def _build_compound_shock_table_rows(top_affected):
-    """將 Atlas Phase 7 複合『量 × 價』衝擊 Top 10 節點格式化為唯讀展示列。"""
+    """將 Atlas Phase 7 複合『量 × 價』衝擊 Top 10 節點格式化為唯讀展示列（防禦性過濾 INTERNAL_DIVISION）。"""
+    if not isinstance(top_affected, (list, tuple)):
+        return []
+    filtered = [
+        r
+        for r in top_affected
+        if isinstance(r, dict)
+        and str(r.get("entity_scope") or "").upper() != "INTERNAL_DIVISION"
+    ]
     rows = []
-    for item in (top_affected or [])[:10]:
-        if not isinstance(item, dict):
-            continue
+    for item in filtered[:10]:
         pe_text, scope_text = _format_implied_pe_cell(item.get("valuation_rerating") or {})
         qty_v = _safe_finite_float(
             item.get("qty_ebit")
@@ -846,18 +869,18 @@ def render(
             atlas_price_shock = _load_atlas_price_shock_readonly(selected_shock_key)
 
             if isinstance(atlas_price_shock, dict) and atlas_price_shock.get("available"):
-                ps_sum = atlas_price_shock.get("summary") or {}
+                raw_ps_sum = atlas_price_shock.get("summary")
+                ps_sum = raw_ps_sum if isinstance(raw_ps_sum, dict) else {}
                 m_ps1, m_ps2, m_ps3, m_ps4 = st.columns(4)
                 m_ps1.metric(
                     "受衝擊下游企業",
-                    f"{int(ps_sum.get('downstream_affected_count') or 0)} 家",
-                    f"最大傳導深度 {int(ps_sum.get('max_propagation_depth') or 0)} 階",
+                    f"{_safe_int_val(ps_sum.get('downstream_affected_count'), 0)} 家",
+                    f"最大傳導深度 {_safe_int_val(ps_sum.get('max_propagation_depth'), 0)} 階",
                     delta_color="off",
                 )
-                total_ebit_imp = _safe_finite_float(ps_sum.get("total_downstream_ebit_impact_bil"))
                 m_ps2.metric(
                     "下游總 EBIT 衝擊",
-                    f"${total_ebit_imp:+,.2f}B" if total_ebit_imp is not None else "N/A",
+                    _format_signed_usd_bil(ps_sum.get("total_downstream_ebit_impact_bil")),
                     "年度損益表口徑 (TTM)",
                     delta_color="off",
                 )
@@ -878,12 +901,16 @@ def render(
                     delta_color="off",
                 )
 
-                top_affected_rows = (atlas_price_shock.get("top_affected") or [])[:10]
+                raw_top_affected = atlas_price_shock.get("top_affected")
+                top_affected_rows = [
+                    r
+                    for r in (raw_top_affected if isinstance(raw_top_affected, list) else [])
+                    if isinstance(r, dict)
+                    and str(r.get("entity_scope") or "").upper() != "INTERNAL_DIVISION"
+                ][:10]
                 if top_affected_rows:
                     table_rows = []
                     for item in top_affected_rows:
-                        if not isinstance(item, dict):
-                            continue
                         pe_text, scope_text = _format_implied_pe_cell(item.get("valuation_rerating") or {})
                         gm_v = _safe_finite_float(item.get("gm_delta_bps"))
                         om_text = _format_om_delta_cell(
@@ -916,38 +943,36 @@ def render(
             atlas_compound_shock = _load_atlas_compound_shock_readonly(selected_shock_key)
 
             if isinstance(atlas_compound_shock, dict) and atlas_compound_shock.get("available"):
-                cs_sum = atlas_compound_shock.get("summary") or {}
-                comp_ebit = _safe_finite_float(cs_sum.get("compound_total_ebit_impact_bil"))
-                qty_ebit = _safe_finite_float(cs_sum.get("qty_total_ebit_impact_bil"))
-                price_surv_ebit = _safe_finite_float(cs_sum.get("price_surviving_ebit_impact_bil"))
-                overlap_adj = _safe_finite_float(cs_sum.get("interaction_overlap_adjustment_bil"))
+                raw_cs_sum = atlas_compound_shock.get("summary")
+                cs_sum = raw_cs_sum if isinstance(raw_cs_sum, dict) else {}
                 max_gm_bps = _safe_finite_float(cs_sum.get("max_margin_compression_bps"))
-                turned_neg_cnt = int(cs_sum.get("turned_negative_count") or 0)
-                affected_cnt = int(cs_sum.get("affected_count") or 0)
-                dual_cnt = int(cs_sum.get("dual_hit_count") or 0)
+                turned_neg_cnt = _safe_int_val(cs_sum.get("turned_negative_count"), 0)
+                affected_cnt = _safe_int_val(cs_sum.get("affected_count"), 0)
+                dual_cnt = _safe_int_val(cs_sum.get("dual_hit_count"), 0)
+                qty_affected_cnt = _safe_int_val(cs_sum.get("qty_affected_count"), 0)
 
                 c_cs1, c_cs2, c_cs3, c_cs4 = st.columns(4)
                 c_cs1.metric(
                     "複合總 EBIT 衝擊",
-                    f"${comp_ebit:+,.2f}B" if comp_ebit is not None else "N/A",
+                    _format_signed_usd_bil(cs_sum.get("compound_total_ebit_impact_bil")),
                     f"受影響 {affected_cnt} 家 / 雙重衝擊 {dual_cnt} 家",
                     delta_color="off",
                 )
                 c_cs2.metric(
                     "純斷鏈損失",
-                    f"${qty_ebit:+,.2f}B" if qty_ebit is not None else "N/A",
-                    f"實體產量流失 ({int(cs_sum.get('qty_affected_count') or 0)} 家)",
+                    _format_signed_usd_bil(cs_sum.get("qty_total_ebit_impact_bil")),
+                    f"實體產量流失 ({qty_affected_cnt} 家)",
                     delta_color="off",
                 )
                 c_cs3.metric(
                     "剩餘產量價格壓縮",
-                    f"${price_surv_ebit:+,.2f}B" if price_surv_ebit is not None else "N/A",
+                    _format_signed_usd_bil(cs_sum.get("price_surviving_ebit_impact_bil")),
                     f"最大毛利 {max_gm_bps:+.1f} bps" if max_gm_bps is not None else "剩餘存活貨量口徑",
                     delta_color="off",
                 )
                 c_cs4.metric(
                     "防重複扣減交叉調整",
-                    f"${overlap_adj:+,.2f}B" if overlap_adj is not None else "N/A",
+                    _format_signed_usd_bil(cs_sum.get("interaction_overlap_adjustment_bil")),
                     f"轉虧 N/M {turned_neg_cnt} 家",
                     delta_color="off",
                 )

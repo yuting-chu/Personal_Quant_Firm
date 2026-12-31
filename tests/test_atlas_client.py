@@ -1995,6 +1995,511 @@ class TestAtlasResearchClient(unittest.TestCase):
         self.assertIn("005930.KS", prompt_rich)
         self.assertIn("絕非自動交易訊號", prompt_rich)
 
+    def test_p1_1_signed_usd_bil_formatter_and_null_capex_no_dollar_na(self):
+        """P1-1 回歸測試：驗證 _format_signed_usd_bil 正負號置於 $ 之前，且 None CapEx/VAaR 絕不出現 '$N/A'。"""
+        # 1. tab_risk._format_signed_usd_bil 格式規則
+        self.assertEqual(tab_risk._format_signed_usd_bil(-43.227), "-$43.23B")
+        self.assertEqual(tab_risk._format_signed_usd_bil(0.649), "+$0.65B")
+        self.assertEqual(tab_risk._format_signed_usd_bil(-0.001), "$0.00B")
+        self.assertEqual(tab_risk._format_signed_usd_bil(0.001), "$0.00B")
+        self.assertEqual(tab_risk._format_signed_usd_bil(0.0), "$0.00B")
+        self.assertEqual(tab_risk._format_signed_usd_bil(-0.0), "$0.00B")
+        self.assertEqual(tab_risk._format_signed_usd_bil(1234.567), "+$1,234.57B")
+        self.assertEqual(tab_risk._format_signed_usd_bil(-1234.567), "-$1,234.57B")
+        for bad_val in (None, float("nan"), float("inf"), float("-inf"), "bad", True, False):
+            self.assertEqual(tab_risk._format_signed_usd_bil(bad_val), "N/A")
+
+        # 2. atlas_client._fmt_usd_bil 與 format_briefing_markdown 對 None CapEx / VAaR 絕不輸出 '$N/A'
+        self.assertEqual(atlas_client._fmt_usd_bil(None), "N/A")
+        self.assertEqual(atlas_client._fmt_usd_bil(float("nan")), "N/A")
+        self.assertEqual(atlas_client._fmt_usd_bil(True), "N/A")
+        self.assertEqual(atlas_client._fmt_usd_bil(400.16), "$400.16B")
+
+        with patch("modules.atlas_client._http_json_request", return_value=None):
+            briefing = atlas_client.fetch_supply_chain_briefing(
+                db_path=self.mock_db_path, allow_sqlite_fallback=True
+            )
+        briefing["top_bottlenecks"] = [
+            {
+                "node_id": "COMP_ASML",
+                "name_zh": "艾司摩爾 (ASML)",
+                "ticker": "ASML.AS",
+                "metric_type": "ghosh_spillover_vaar",
+                "spillover_value_added_loss_bil": None,
+                "downstream_affected_count": 10,
+                "ghosh_linear_multiplier": None,
+            }
+        ]
+        null_capex = {
+            "available": True,
+            "source_mode": "http_live",
+            "hyperscalers_csp": {
+                "latest_quarter_label": "2026Q3",
+                "latest_quarter_total_capex_usd_bil": None,
+                "ttm_total_capex_usd_bil": None,
+                "weighted_yoy_pct": None,
+                "weighted_capex_intensity_pct": None,
+                "cohort_pulse_regime": "INSUFFICIENT_CAPEX_DATA",
+                "cohort_pulse_regime_zh": "無季報 CapEx 資料",
+            },
+            "fab_memory_capex_anchors": {
+                "latest_quarter_label": "2026Q3",
+                "latest_quarter_total_capex_usd_bil": None,
+                "ttm_total_capex_usd_bil": None,
+                "weighted_yoy_pct": None,
+                "weighted_capex_intensity_pct": None,
+            },
+        }
+        md = atlas_client.format_briefing_markdown(briefing, capex_pulse=null_capex)
+        self.assertNotIn("$N/A", md)
+        self.assertIn("`N/A`", md)
+        self.assertIn("4Q TTM N/A", md)
+
+    def _create_synthetic_capex_and_lead_lag_db(self, filename: str = "atlas_syn_phase9.db") -> str:
+        """建立獨立於本機 atlas.db 之合成唯讀測試庫（含 CapEx 季報與 25 欄 edge_lead_lag_stats）。"""
+        db_path = os.path.join(self._tmpdir.name, filename)
+        conn = sqlite3.connect(db_path)
+        conn.executescript(
+            """
+            CREATE TABLE companies (
+                company_id INTEGER PRIMARY KEY, node_id TEXT, ticker TEXT,
+                name_zh TEXT, headquarters_country TEXT, entity_scope TEXT, valuation_scope TEXT,
+                latest_quarter_end TEXT, capex_latest_usd_bil REAL, capex_yoy_pct REAL,
+                capex_pulse_regime TEXT, fetched_at TEXT
+            );
+            CREATE TABLE nodes (
+                node_id TEXT PRIMARY KEY, name_zh TEXT, layer_id INTEGER, company_id INTEGER
+            );
+            CREATE TABLE edges (
+                edge_id INTEGER PRIMARY KEY, source_node_id TEXT, target_node_id TEXT, flow_channel TEXT
+            );
+            CREATE TABLE company_quarterly_history (
+                node_id TEXT, period_end TEXT, fiscal_quarter_label TEXT, currency TEXT,
+                revenue_usd_bil REAL, capex_usd_bil REAL, capex_intensity_pct REAL, capex_yoy_pct REAL
+            );
+            CREATE TABLE edge_lead_lag_stats (
+                edge_id INTEGER PRIMARY KEY,
+                source_node_id TEXT,
+                target_node_id TEXT,
+                source_ticker TEXT,
+                target_ticker TEXT,
+                both_standalone INTEGER,
+                is_cross_border INTEGER,
+                signal_type TEXT,
+                exclusion_reason TEXT,
+                source_adf_stationary INTEGER,
+                target_adf_stationary INTEGER,
+                forward_fdr_qvalue REAL,
+                reverse_fdr_qvalue REAL,
+                forward_best_lag_weeks INTEGER,
+                reverse_best_lag_weeks INTEGER,
+                forward_cum_beta REAL,
+                reverse_cum_beta REAL,
+                forward_half_sample_consistent INTEGER,
+                reverse_half_sample_consistent INTEGER,
+                divergence_spread_4w_pct REAL,
+                divergence_zscore_4w REAL,
+                divergence_spread_12w_pct REAL,
+                divergence_zscore_12w REAL,
+                divergence_status TEXT,
+                as_of_date TEXT
+            );
+            """
+        )
+        # 4 家 CSP：MSFT / GOOGL / META 連續 4 季（合計 TTM = 135.921 + 159.804 + 104.438 = 400.163 -> 400.16），
+        # AMZN 缺 2026Q2（183d 斷層），但有更早連續 4 季（2026Q1..2025Q2）作為防滑動陷阱測試
+        conn.executemany(
+            "INSERT INTO companies VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+            [
+                (1, "COMP_MICROSOFT", "MSFT", "微軟", "US", "CONSOLIDATED", "STANDALONE_EQUITY", "2026-09-30", 39.367, 103.0, "SURGING_EXPANSION", "2026-12-28T00:00:00Z"),
+                (2, "COMP_AMAZON", "AMZN", "亞馬遜", "US", "CONSOLIDATED", "STANDALONE_EQUITY", "2026-09-30", 77.259, 120.1, "SURGING_EXPANSION", "2026-12-28T00:00:00Z"),
+                (3, "COMP_GOOGLE", "GOOGL", "Alphabet", "US", "CONSOLIDATED", "STANDALONE_EQUITY", "2026-09-30", 51.355, 114.4, "SURGING_EXPANSION", "2026-12-28T00:00:00Z"),
+                (4, "COMP_META", "META", "Meta", "US", "CONSOLIDATED", "STANDALONE_EQUITY", "2026-09-30", 33.942, 80.3, "SURGING_EXPANSION", "2026-12-28T00:00:00Z"),
+            ],
+        )
+        conn.executemany(
+            "INSERT INTO nodes VALUES (?,?,?,?)",
+            [
+                ("COMP_MICROSOFT", "微軟 (Microsoft)", 8, 1),
+                ("COMP_AMAZON", "亞馬遜 (Amazon)", 8, 2),
+                ("COMP_GOOGLE", "谷歌 (Alphabet)", 8, 3),
+                ("COMP_META", "Meta", 8, 4),
+                ("COMP_LAM_RESEARCH", "科林研發 (Lam Research)", 3, None),
+                ("COMP_SAMSUNG_FOUNDRY", "三星代工 (Samsung Foundry)", 4, None),
+                ("COMP_SAMSUNG_MEMORY", "三星記憶體 (Samsung Memory)", 5, None),
+                ("COMP_KIOXIA", "鎧俠 (Kioxia)", 5, None),
+                ("COMP_SANDISK", "晟碟 (SanDisk)", 5, None),
+                ("COMP_DISCO", "迪思科 (DISCO)", 3, None),
+                ("COMP_TSMC", "台積電 (TSMC)", 4, None),
+                ("COMP_BESI", "貝思 (BESI)", 3, None),
+                ("COMP_SK_HYNIX", "SK海力士", 5, None),
+            ],
+        )
+        conn.executemany(
+            "INSERT INTO company_quarterly_history VALUES (?,?,?,?,?,?,?,?)",
+            [
+                # MSFT: TTM = 135.921
+                ("COMP_MICROSOFT", "2025-09-30", "2025Q3", "USD", 65.0, 19.394, 29.8, None),
+                ("COMP_MICROSOFT", "2025-12-31", "2025Q4", "USD", 69.0, 29.876, 43.3, None),
+                ("COMP_MICROSOFT", "2026-03-31", "2026Q1", "USD", 70.0, 30.876, 44.1, None),
+                ("COMP_MICROSOFT", "2026-06-30", "2026Q2", "USD", 74.0, 35.802, 48.4, None),
+                ("COMP_MICROSOFT", "2026-09-30", "2026Q3", "USD", 80.0, 39.367, 49.2, 102.99),
+                # AMZN: 缺 2026-06-30 (183d gap)，不可滑動回退採用 2026Q1..2025Q2 的舊視窗
+                ("COMP_AMAZON", "2025-06-30", "2025Q2", "USD", 150.0, 32.183, 21.5, None),
+                ("COMP_AMAZON", "2025-09-30", "2025Q3", "USD", 160.0, 35.095, 21.9, None),
+                ("COMP_AMAZON", "2025-12-31", "2025Q4", "USD", 170.0, 39.522, 23.2, None),
+                ("COMP_AMAZON", "2026-03-31", "2026Q1", "USD", 175.0, 44.203, 25.3, None),
+                ("COMP_AMAZON", "2026-09-30", "2026Q3", "USD", 185.0, 77.259, 41.8, 120.14),
+                # GOOGL: TTM = 159.804
+                ("COMP_GOOGLE", "2025-09-30", "2025Q3", "USD", 88.0, 23.953, 27.2, None),
+                ("COMP_GOOGLE", "2025-12-31", "2025Q4", "USD", 92.0, 27.851, 30.3, None),
+                ("COMP_GOOGLE", "2026-03-31", "2026Q1", "USD", 94.0, 35.674, 38.0, None),
+                ("COMP_GOOGLE", "2026-06-30", "2026Q2", "USD", 98.0, 44.924, 45.8, None),
+                ("COMP_GOOGLE", "2026-09-30", "2026Q3", "USD", 102.0, 51.355, 50.3, 114.40),
+                # META: TTM = 104.438
+                ("COMP_META", "2025-09-30", "2025Q3", "USD", 42.0, 18.829, 44.8, None),
+                ("COMP_META", "2025-12-31", "2025Q4", "USD", 45.0, 21.383, 47.5, None),
+                ("COMP_META", "2026-03-31", "2026Q1", "USD", 46.0, 18.997, 41.3, None),
+                ("COMP_META", "2026-06-30", "2026Q2", "USD", 49.0, 30.116, 61.5, None),
+                ("COMP_META", "2026-09-30", "2026Q3", "USD", 52.0, 33.942, 65.3, 80.26),
+            ],
+        )
+        conn.executemany(
+            "INSERT INTO edges VALUES (?,?,?,?)",
+            [
+                (101, "COMP_LAM_RESEARCH", "COMP_SAMSUNG_FOUNDRY", "ETCH_EQUIPMENT"),
+                (102, "COMP_LAM_RESEARCH", "COMP_SAMSUNG_MEMORY", "ETCH_EQUIPMENT"),
+                (103, "COMP_KIOXIA", "COMP_SANDISK", "NAND_JV"),
+                (104, "COMP_DISCO", "COMP_TSMC", "DICING_EQUIPMENT"),
+                (105, "COMP_BESI", "COMP_SK_HYNIX", "HYBRID_BONDING"),
+                (106, "COMP_MICROSOFT", "COMP_GOOGLE", "CLOUD_PEER"),
+            ],
+        )
+        conn.executemany(
+            "INSERT INTO edge_lead_lag_stats VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            [
+                # 101 & 102: 同代碼對 (LRCX, 005930.KS) 三星雙事業部，Top-5 必去重僅保留 edge 101
+                (101, "COMP_LAM_RESEARCH", "COMP_SAMSUNG_FOUNDRY", "LRCX", "005930.KS", 0, 1, "UPSTREAM_LEADS", None, 1, 1, 0.002, 0.80, 2, 1, 0.45, 0.05, 1, 0, 18.0, 2.6, 42.0, 4.5, "UPSTREAM_OUTPERFORMING", "2026-12-25"),
+                (102, "COMP_LAM_RESEARCH", "COMP_SAMSUNG_MEMORY", "LRCX", "005930.KS", 0, 1, "UPSTREAM_LEADS", None, 1, 1, 0.002, 0.80, 2, 1, 0.45, 0.05, 1, 0, 18.0, 2.6, 42.0, 4.5, "UPSTREAM_OUTPERFORMING", "2026-12-25"),
+                # 103: BIDIRECTIONAL 且 q_rev < q_fwd (下游領先主導)
+                (103, "COMP_KIOXIA", "COMP_SANDISK", "285A.T", "SNDK", 1, 1, "BIDIRECTIONAL", None, 1, 1, 0.048, 0.012, 3, 1, 0.31, 0.62, 1, 1, -12.0, -2.1, -28.0, -3.4, "DOWNSTREAM_OUTPERFORMING", "2026-12-25"),
+                # 104: BIDIRECTIONAL 且 q_fwd <= q_rev (上游領先主導)
+                (104, "COMP_DISCO", "COMP_TSMC", "6146.T", "2330.TW", 1, 1, "BIDIRECTIONAL", None, 1, 1, 0.008, 0.025, 4, 2, 0.54, 0.22, 1, 1, 8.0, 1.2, 14.0, 1.5, "ALIGNED", "2026-12-25"),
+                # 105: UPSTREAM_LEADS 單一有效邊
+                (105, "COMP_BESI", "COMP_SK_HYNIX", "BESI.AS", "000660.KS", 1, 1, "UPSTREAM_LEADS", None, 1, 1, 0.0005, 0.65, 4, 1, 0.59, 0.04, 1, 0, 22.0, 3.1, 50.0, 5.2, "UPSTREAM_OUTPERFORMING", "2026-12-25"),
+                # 106: SYNCHRONOUS_EFFICIENT
+                (106, "COMP_MICROSOFT", "COMP_GOOGLE", "MSFT", "GOOGL", 1, 0, "SYNCHRONOUS_EFFICIENT", None, 1, 1, 0.55, 0.62, 1, 1, 0.10, 0.08, 0, 0, 2.0, 0.4, 3.0, 0.6, "ALIGNED", "2026-12-25"),
+            ],
+        )
+        conn.commit()
+        conn.close()
+        return db_path
+
+    def test_p1_2_malformed_http_json_resilience_and_tab_industry_bad_lag(self):
+        """P1-2 回歸測試：驗證異常 HTTP JSON 與非序列化自訂參數絕不拋出例外，能乾淨降級至 SQLite 或 offline。"""
+        # 1. _safe_int / _safe_opt_int 嚴格拒絕 bool / None / NaN / Inf / 非數值字串
+        for bad in (None, "", True, False, float("nan"), float("inf"), float("-inf"), "bad", [], {}):
+            self.assertIsNone(atlas_client._safe_opt_int(bad))
+            self.assertEqual(atlas_client._safe_int(bad, 7), 7)
+        self.assertEqual(atlas_client._safe_opt_int(4), 4)
+        self.assertEqual(atlas_client._safe_opt_int("4"), 4)
+        self.assertEqual(atlas_client._safe_opt_int(4.0), 4)
+        self.assertEqual(atlas_client._safe_int(-3), -3)
+
+        syn_db = self._create_synthetic_capex_and_lead_lag_db("atlas_malformed_fb.db")
+
+        # 2. CapEx Pulse：cohorts=123 與 summary='unexpected' 乾淨降級至 SQLite mode=ro
+        for bad_resp in (
+            {"status": "success", "data": {"cohorts": 123}, "summary": {}},
+            {
+                "status": "success",
+                "data": {"cohorts": [{"cohort_id": "HYPERSCALERS_CSP", "members": "bad"}]},
+                "summary": "unexpected",
+            },
+        ):
+            with patch("modules.atlas_client._http_json_request", return_value=bad_resp):
+                res_fb = atlas_client.fetch_capex_pulse_readonly(
+                    db_path=syn_db, allow_sqlite_fallback=True
+                )
+                res_no_fb = atlas_client.fetch_capex_pulse_readonly(
+                    db_path=syn_db, allow_sqlite_fallback=False
+                )
+            self.assertTrue(res_fb["available"])
+            self.assertEqual(res_fb["source_mode"], "sqlite_readonly_fallback")
+            self.assertFalse(res_no_fb["available"])
+            self.assertEqual(res_no_fb["source_mode"], "offline")
+
+        # _normalize_capex_cohort_summary 面對非 list members 與非整數計數不崩潰
+        norm_c = atlas_client._normalize_capex_cohort_summary(
+            {
+                "cohort_id": "HYPERSCALERS_CSP",
+                "members": 999,
+                "member_count": "bad",
+                "ttm_covered_count": True,
+                "yoy_covered_count": float("nan"),
+            }
+        )
+        self.assertEqual(norm_c["members"], [])
+        self.assertEqual(norm_c["member_count"], 0)
+        self.assertEqual(norm_c["ttm_covered_count"], 0)
+        self.assertEqual(norm_c["yoy_covered_count"], 0)
+
+        # 3. Lead-Lag：edge_id='bad'、summary='unexpected' 與非 list data 絕不崩潰並可降級 SQLite
+        bad_edge_id_resp = {
+            "status": "success",
+            "summary": {"tested_edges_count": "bad"},
+            "data": [
+                {
+                    "edge_id": "bad",
+                    "source_node_id": "COMP_A",
+                    "target_node_id": "COMP_B",
+                    "source_ticker": "AAA",
+                    "target_ticker": "BBB",
+                    "signal_type": "UPSTREAM_LEADS",
+                    "exclusion_reason": None,
+                    "forward_fdr_qvalue": 0.01,
+                    "forward_best_lag_weeks": "bad",
+                    "forward_cum_beta": 0.42,
+                    "forward_half_sample_consistent": True,
+                }
+            ],
+        }
+        with patch("modules.atlas_client._http_json_request", return_value=bad_edge_id_resp):
+            res_bad_eid = atlas_client.fetch_lead_lag_highlights_readonly(
+                db_path=syn_db, allow_sqlite_fallback=False
+            )
+        self.assertTrue(res_bad_eid["available"])
+        self.assertEqual(res_bad_eid["top_consistent_leads"][0]["edge_id"], 0)
+        self.assertIsNone(res_bad_eid["top_consistent_leads"][0]["best_lag_weeks"])
+        self.assertEqual(res_bad_eid["summary"]["tested_edges_count"], 1)
+
+        for bad_ll_resp in (
+            {"status": "success", "data": [{"edge_id": "bad"}], "summary": "unexpected"},
+            {"status": "success", "data": "not-a-list", "summary": {}},
+        ):
+            with patch("modules.atlas_client._http_json_request", return_value=bad_ll_resp):
+                res_ll_fb = atlas_client.fetch_lead_lag_highlights_readonly(
+                    db_path=syn_db, allow_sqlite_fallback=True
+                )
+            self.assertTrue(res_ll_fb["available"])
+            self.assertEqual(res_ll_fb["source_mode"], "sqlite_readonly_fallback")
+
+        # 4. run_compound_shock_readonly 與 run_price_shock_readonly：summary='unexpected'、affected_nodes=123、不可 JSON 序列化自訂 dict
+        for bad_shock_resp in (
+            {"status": "success", "data": {"summary": "unexpected", "affected_nodes": []}},
+            {"status": "success", "data": {"summary": {}, "affected_nodes": 123}},
+        ):
+            with patch("modules.atlas_client._http_json_request", return_value=bad_shock_resp):
+                cs_res = atlas_client.run_compound_shock_readonly("taiwan_strait_blockade_plus_tariff")
+                ps_res = atlas_client.run_price_shock_readonly("jpy_carry_unwind_15pct")
+            self.assertFalse(cs_res["available"])
+            self.assertEqual(cs_res["source_mode"], "offline")
+            self.assertFalse(ps_res["available"])
+            self.assertEqual(ps_res["source_mode"], "offline")
+
+        non_serializable = {"scenario_label": "bad", "bad_obj": object()}
+        cs_non_ser = atlas_client.run_compound_shock_readonly(non_serializable)
+        ps_non_ser = atlas_client.run_price_shock_readonly(non_serializable)
+        self.assertFalse(cs_non_ser["available"])
+        self.assertEqual(cs_non_ser["source_mode"], "offline")
+        self.assertFalse(ps_non_ser["available"])
+        self.assertEqual(ps_non_ser["source_mode"], "offline")
+
+        # 5. tab_industry._build_lead_lag_tables 防禦非法 best_lag_weeks（字串/bool/NaN/Inf）
+        leads_df, div_df = tab_industry._build_lead_lag_tables(
+            {
+                "available": True,
+                "top_consistent_leads": [
+                    {"source_name_zh": "A", "target_name_zh": "B", "signal_type": "UPSTREAM_LEADS", "best_lag_weeks": "bad"},
+                    {"source_name_zh": "C", "target_name_zh": "D", "signal_type": "UPSTREAM_LEADS", "best_lag_weeks": True},
+                    {"source_name_zh": "E", "target_name_zh": "F", "signal_type": "UPSTREAM_LEADS", "best_lag_weeks": float("nan")},
+                    {"source_name_zh": "G", "target_name_zh": "H", "signal_type": "UPSTREAM_LEADS", "best_lag_weeks": 3.0},
+                ],
+                "top_strong_divergences": "not-a-list",
+            }
+        )
+        self.assertEqual(list(leads_df["最佳領先週"]), ["N/A", "N/A", "N/A", "3w"])
+        self.assertTrue(div_df.empty)
+
+    def test_p0_2_anchored_4q_ttm_no_stale_window_and_coverage_formatting(self):
+        """跨倉 P0-2 對齊：嚴格最新季錨定 4Q TTM（AMZN 斷層回傳 None 不混入過期視窗）與 3/4 覆蓋率揭露。"""
+        # 1. 直接測試 _compute_strict_4q_ttm_capex 錨定邏輯
+        amzn_like_desc = [
+            {"period_end": "2026-09-30", "capex_usd_bil": 77.259},
+            {"period_end": "2026-03-31", "capex_usd_bil": 44.203},  # 183d 斷層
+            {"period_end": "2025-12-31", "capex_usd_bil": 39.522},
+            {"period_end": "2025-09-30", "capex_usd_bil": 35.095},
+            {"period_end": "2025-06-30", "capex_usd_bil": 32.183},
+        ]
+        self.assertIsNone(atlas_client._compute_strict_4q_ttm_capex(amzn_like_desc))
+
+        latest_null_desc = [
+            {"period_end": "2026-09-30", "capex_usd_bil": None},  # 最新季缺值，不可滑動至 1..4
+            {"period_end": "2026-06-30", "capex_usd_bil": 30.0},
+            {"period_end": "2026-03-31", "capex_usd_bil": 28.0},
+            {"period_end": "2025-12-31", "capex_usd_bil": 26.0},
+            {"period_end": "2025-09-30", "capex_usd_bil": 24.0},
+        ]
+        self.assertIsNone(atlas_client._compute_strict_4q_ttm_capex(latest_null_desc))
+
+        continuous_desc = [
+            {"period_end": "2026-09-30", "capex_usd_bil": 39.367},
+            {"period_end": "2026-06-30", "capex_usd_bil": 35.802},
+            {"period_end": "2026-03-31", "capex_usd_bil": 30.876},
+            {"period_end": "2025-12-31", "capex_usd_bil": 29.876},
+        ]
+        self.assertAlmostEqual(
+            atlas_client._compute_strict_4q_ttm_capex(continuous_desc), 135.921, places=4
+        )
+
+        # 2. 合成 SQLite 驗證 3/4 覆蓋與 $400.16B 精確對齊，以及 Tab 2 / Markdown / LLM Prompt 揭露格式
+        syn_db = self._create_synthetic_capex_and_lead_lag_db("atlas_p02_ttm.db")
+        res_syn = atlas_client.fetch_capex_pulse_readonly(
+            db_path=syn_db, allow_sqlite_fallback=True, prefer_http=False
+        )
+        self.assertTrue(res_syn["available"])
+        csp = res_syn["hyperscalers_csp"]
+        self.assertEqual(csp["member_count"], 4)
+        self.assertEqual(csp["ttm_covered_count"], 3)
+        self.assertAlmostEqual(csp["ttm_total_capex_usd_bil"], 400.16, places=2)
+        members_by_id = {m["node_id"]: m for m in csp["members"]}
+        self.assertIsNone(members_by_id["COMP_AMAZON"]["ttm_capex_usd_bil"])
+        self.assertAlmostEqual(members_by_id["COMP_MICROSOFT"]["ttm_capex_usd_bil"], 135.921, places=3)
+
+        # Tab 2 卡片與 Markdown / LLM Prompt 均明確顯示 "4Q TTM $400.16B (3/4 家連續)"
+        self.assertEqual(tab_industry._format_capex_ttm_delta(csp), "4Q TTM $400.16B (3/4 家連續)")
+        self.assertEqual(
+            tab_industry._format_capex_ttm_delta(
+                {"ttm_total_capex_usd_bil": 182.82, "ttm_covered_count": 5, "member_count": 5}
+            ),
+            "4Q TTM $182.82B",
+        )
+        with patch("modules.atlas_client._http_json_request", return_value=None):
+            briefing = atlas_client.fetch_supply_chain_briefing(
+                db_path=self.mock_db_path, allow_sqlite_fallback=True
+            )
+        md = atlas_client.format_briefing_markdown(briefing, capex_pulse=res_syn)
+        prompt_txt = atlas_client.format_briefing_for_llm_prompt(briefing, capex_pulse=res_syn)
+        self.assertIn("4Q TTM $400.16B (3/4 家連續)", md)
+        self.assertIn("4Q TTM $400.16B (3/4 家連續)", prompt_txt)
+
+        # 3. 若本機真實 atlas.db 存在，同步驗證 1:1 數值對齊
+        if os.path.isfile(atlas_client.DEFAULT_ATLAS_DB_PATH):
+            res_real = atlas_client.fetch_capex_pulse_readonly(
+                db_path=atlas_client.DEFAULT_ATLAS_DB_PATH,
+                allow_sqlite_fallback=True,
+                prefer_http=False,
+            )
+            csp_real = res_real["hyperscalers_csp"]
+            self.assertEqual(csp_real["member_count"], 4)
+            self.assertEqual(csp_real["ttm_covered_count"], 3)
+            self.assertAlmostEqual(csp_real["ttm_total_capex_usd_bil"], 400.16, places=2)
+            amzn_real = next(m for m in csp_real["members"] if m["node_id"] == "COMP_AMAZON")
+            self.assertIsNone(amzn_real["ttm_capex_usd_bil"])
+
+    def test_p2_synthetic_sqlite_lead_lag_dedup_bidirectional_and_hardening(self):
+        """P2-1~P2-5 回歸測試：合成 SQLite Lead-Lag、代碼對去重、雙向主導方向、INTERNAL_DIVISION 防禦、prefer_http=False 與 price-shock 零寫入。"""
+        # P2-3: _LEAD_LAG_REQUIRED_COLS 必含 both_standalone 與 is_cross_border
+        self.assertIn("both_standalone", atlas_client._LEAD_LAG_REQUIRED_COLS)
+        self.assertIn("is_cross_border", atlas_client._LEAD_LAG_REQUIRED_COLS)
+
+        syn_db = self._create_synthetic_capex_and_lead_lag_db("atlas_p2_hardening.db")
+
+        # P2-1: prefer_http=False 必須完全略過 HTTP 探測，直走 SQLite mode=ro
+        with patch(
+            "modules.atlas_client._http_json_request",
+            side_effect=AssertionError("prefer_http=False 不應呼叫 HTTP"),
+        ) as mock_http:
+            capex_fast = atlas_client.fetch_capex_pulse_readonly(
+                db_path=syn_db, allow_sqlite_fallback=True, prefer_http=False
+            )
+            ll_fast = atlas_client.fetch_lead_lag_highlights_readonly(
+                db_path=syn_db, allow_sqlite_fallback=True, prefer_http=False
+            )
+        self.assertEqual(mock_http.call_count, 0)
+        self.assertTrue(capex_fast["available"])
+        self.assertEqual(capex_fast["source_mode"], "sqlite_readonly_fallback")
+        self.assertTrue(ll_fast["available"])
+        self.assertEqual(ll_fast["source_mode"], "sqlite_readonly_fallback")
+
+        # P2-4: 合成 SQLite 驗證同代碼對 (LRCX, 005930.KS) 於 Top-5 去重，且 BIDIRECTIONAL 雙向主導方向與 lag/beta 嚴格配對
+        top_leads = ll_fast["top_consistent_leads"]
+        top_divs = ll_fast["top_strong_divergences"]
+        lead_pairs = [(x["source_ticker"], x["target_ticker"]) for x in top_leads]
+        div_pairs = [(x["source_ticker"], x["target_ticker"]) for x in top_divs]
+        self.assertEqual(len(lead_pairs), len(set(lead_pairs)))
+        self.assertEqual(len(div_pairs), len(set(div_pairs)))
+        self.assertEqual(lead_pairs.count(("LRCX", "005930.KS")), 1)
+        self.assertEqual(div_pairs.count(("LRCX", "005930.KS")), 1)
+        # 依 min_qvalue ASC 排序：[105 (0.0005), 101 (0.002), 104 (0.008), 103 (0.012)]（102 已被去重）
+        self.assertEqual([x["edge_id"] for x in top_leads], [105, 101, 104, 103])
+
+        by_eid = {x["edge_id"]: x for x in top_leads}
+        # Edge 104: BIDIRECTIONAL q_fwd=0.008 <= q_rev=0.025 -> 上游領先，lag=4, beta=0.54
+        self.assertEqual(by_eid[104]["dominant_direction_zh"], "上游領先")
+        self.assertEqual(by_eid[104]["best_lag_weeks"], 4)
+        self.assertAlmostEqual(by_eid[104]["cum_beta"], 0.54, places=2)
+        # Edge 103: BIDIRECTIONAL q_rev=0.012 < q_fwd=0.048 -> 下游領先，lag=1, beta=0.62
+        self.assertEqual(by_eid[103]["dominant_direction_zh"], "下游領先")
+        self.assertEqual(by_eid[103]["best_lag_weeks"], 1)
+        self.assertAlmostEqual(by_eid[103]["cum_beta"], 0.62, places=2)
+
+        # tab_industry 表格清楚顯示雙向主導方向
+        leads_df, _ = tab_industry._build_lead_lag_tables(ll_fast)
+        dir_by_up = dict(zip(leads_df["上游企業"], leads_df["領先方向"]))
+        self.assertEqual(dir_by_up["迪思科 (DISCO) (6146.T)"], "雙向領先（主導：上游領先）")
+        self.assertEqual(dir_by_up["鎧俠 (Kioxia) (285A.T)"], "雙向領先（主導：下游領先）")
+        self.assertEqual(dir_by_up["貝思 (BESI) (BESI.AS)"], "上游領先")
+
+        # P2-3: 若舊版 edge_lead_lag_stats 缺少 both_standalone，SQLite fallback 必須優雅回傳 None/offline
+        missing_col_db = os.path.join(self._tmpdir.name, "atlas_ll_missing_col.db")
+        conn_mc = sqlite3.connect(missing_col_db)
+        conn_mc.execute("CREATE TABLE edge_lead_lag_stats (edge_id INTEGER, source_node_id TEXT)")
+        conn_mc.commit()
+        conn_mc.close()
+        self.assertIsNone(
+            atlas_client._build_lead_lag_highlights_from_sqlite_readonly(missing_col_db, 5, 5, 2.0)
+        )
+
+        # P2-2: tab_risk._build_compound_shock_table_rows 先過濾 INTERNAL_DIVISION 再取 [:10]
+        raw_comp_nodes = [
+            {"node_id": "INT_0", "name_zh": "內部部門0", "ticker": "AAPL", "entity_scope": "INTERNAL_DIVISION", "compound_ebit": -9.0},
+            {"node_id": "EXT_1", "name_zh": "外部廠1", "ticker": "E1", "entity_scope": "CONSOLIDATED", "compound_ebit": -8.0},
+            {"node_id": "INT_2", "name_zh": "內部部門2", "ticker": "NVDA", "entity_scope": "internal_division", "compound_ebit": -7.5},
+        ] + [
+            {"node_id": f"EXT_{i}", "name_zh": f"外部廠{i}", "ticker": f"E{i}", "entity_scope": "CONSOLIDATED", "compound_ebit": -float(i)}
+            for i in range(2, 12)
+        ]
+        comp_rows = tab_risk._build_compound_shock_table_rows(raw_comp_nodes)
+        self.assertEqual(len(comp_rows), 10)
+        self.assertNotIn("內部部門0", [r["企業"] for r in comp_rows])
+        self.assertNotIn("內部部門2", [r["企業"] for r in comp_rows])
+        self.assertEqual(comp_rows[0]["企業"], "外部廠1")
+        self.assertEqual(comp_rows[-1]["企業"], "外部廠10")
+
+        # P2-5: run_price_shock_readonly 面對自訂 dict 試圖設 log_to_db=True 亦須無條件覆寫為 False
+        captured_ps = []
+
+        def fake_ps_http(base_url, path, method="GET", payload=None, timeout=2.5):
+            captured_ps.append(dict(payload or {}))
+            return {
+                "status": "success",
+                "data": {"parameters": payload, "summary": {"downstream_affected_count": 1}, "affected_nodes": []},
+            }
+
+        with patch("modules.atlas_client._http_json_request", side_effect=fake_ps_http):
+            res_ps_override = atlas_client.run_price_shock_readonly(
+                {
+                    "shock_mode": "fx_appreciation",
+                    "appreciating_currency_countries": ["JP"],
+                    "fx_appreciation_pct": 15.0,
+                    "log_to_db": True,
+                }
+            )
+        self.assertTrue(res_ps_override["available"])
+        self.assertEqual(len(captured_ps), 1)
+        self.assertIs(captured_ps[0]["log_to_db"], False)
+
 
 if __name__ == "__main__":
     unittest.main()
